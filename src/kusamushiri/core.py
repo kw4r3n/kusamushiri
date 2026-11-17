@@ -55,7 +55,6 @@ from kusamushiri.view_cache import PendingView
 SEARCH_PATH = "search"
 SCROLL_WAIT_MS = 2_000  # Time for new posts to load after scroll
 MAX_SCROLL_ATTEMPTS = 50
-MAX_COLLECTION_CYCLES = 100
 EMPTY_STATE_SCROLL_Y = 1_000  # Smaller scroll when no articles visible (avoids overshoot)
 COLLECTION_SCROLL_Y = 1_500  # Scroll distance during active collection (triggers incremental load)
 MAX_STABLE_SCROLL_CYCLES = 3
@@ -876,18 +875,15 @@ class XDeleterCore:
             should_stop=False,
         )
         stable_scroll_cycles = 0
-        collection_cycles = 0
         logger.info("Starting scroll loop...")
 
         while (
             len(collected_posts) < request.max_posts
             and empty_state.scroll_attempts < MAX_SCROLL_ATTEMPTS
-            and collection_cycles < MAX_COLLECTION_CYCLES
             and not self.is_cancel_requested()
         ):
-            collection_cycles += 1
             if on_progress is not None:
-                on_progress(len(seen_urls), collection_cycles, MAX_COLLECTION_CYCLES)
+                on_progress(len(seen_urls), len(collected_posts), request.max_posts)
             articles = page.locator(POST_ARTICLE_SELECTOR).all()
 
             if not articles:
@@ -960,13 +956,6 @@ class XDeleterCore:
                 stable_scroll_cycles = 0
                 empty_state.previous_scroll_height = current_scroll_height
 
-        if collection_cycles >= MAX_COLLECTION_CYCLES and len(collected_posts) < request.max_posts:
-            self.collection_limit_reached = True
-            logger.warning(
-                "Collection stopped at the absolute cycle limit (%s); scanned %s unique URLs.",
-                MAX_COLLECTION_CYCLES,
-                len(seen_urls),
-            )
         if self.is_cancel_requested():
             logger.info("Post collection cancelled after gathering %s posts.", len(collected_posts))
         else:

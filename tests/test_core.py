@@ -449,8 +449,7 @@ def test_search_and_collect_posts_continues_when_scroll_height_fails(monkeypatch
     assert posts == []
 
 
-def test_search_and_collect_posts_reports_progress_and_stops_at_absolute_limit(monkeypatch) -> None:
-    monkeypatch.setattr("kusamushiri.core.MAX_COLLECTION_CYCLES", 2)
+def test_search_and_collect_posts_reports_progress_against_max_posts(monkeypatch) -> None:
     core = XDeleterCore()
     core._browser.page = EmptySearchPage()
     progress: list[tuple[int, int, int]] = []
@@ -459,8 +458,8 @@ def test_search_and_collect_posts_reports_progress_and_stops_at_absolute_limit(m
     posts = core.search_and_collect_posts(request, on_progress=lambda *values: progress.append(values))
 
     assert posts == []
-    assert progress == [(0, 1, 2), (0, 2, 2)]
-    assert core.collection_limit_reached is True
+    assert progress and set(progress) == {(0, 0, 1)}
+    assert core.collection_limit_reached is False
 
 
 def test_stop_browser_closes_context_without_accessing_closed_page() -> None:
