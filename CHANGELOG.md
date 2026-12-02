@@ -5,6 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+- Drop the fixed 100-cycle cap on post collection: it now stops at `max_posts`, the end of the
+  timeline, repeated empty scrolls or cancel, and progress is reported against `max_posts`.
+- Headless runs on Linux use an Xvfb virtual display (forced to X11) when Xvfb is installed, so the
+  browser keeps its headed fingerprint; without Xvfb they fall back to Chromium's new headless mode.
+- Wait for a delete request that X dispatches only after the DOM has already changed, instead of
+  recording the delete as ambiguous, and log why an HTTP 401/403 stopped a post-action batch.
+
 - Skip posts X itself reports as already deleted (HTTP 404/410, or a deleted `TweetDetail` /
   `TweetResultByRestId` answer for that exact post) instead of waiting out the 30 s page timeout and
   stopping the batch. Skipped deleted posts are recorded in `deleted-posts.json`, count as skipped in the

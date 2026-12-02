@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kusamushiri"
-version = "0.3.0"
+version = "0.4.0"
 description = "Tidy up your X (Twitter) account: bulk-delete posts and undo reposts with a Qt desktop UI."
 readme = "README.md"
 license = "MIT"
