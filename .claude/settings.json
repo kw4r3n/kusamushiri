@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__rrawrlet__review_diff",
+      "mcp__ccd_pr__get_status",
+      "Bash(ruff format --check *)",
+      "mcp__rrawrlet__investigate",
+      "mcp__rrawrlet__list_models",
+      "mcp__rrawrlet__run_result",
+      "mcp__rrawrlet__usage_stats"
+    ]
+  }
+}

@@ -179,11 +179,11 @@ def test_change_after_menu_prevents_confirmation_and_is_held(live_shape, tmp_pat
     with core.verified_single_post_scope(TARGET, "author", current_view_only=True, is_current=lambda: current[0]):
         results = run_post_actions(core, [TARGET], 0, POLICY, journal=ActionJournal(path, "synthetic"))
     expected = "retryable" if change == "cancel" else "blocked"
-    assert not results[0].success and results[0].failure_kind == expected
+    assert not results[0].success and results[0].failure_kind == expected and not results[0].submitted
     assert page.submissions == 0 and len(page.clicks) == 1 and not page.gotos
     with ActionJournal(path, "synthetic") as journal:
-        previous = journal.previous_result(TARGET)
-        assert previous is None if change == "cancel" else previous.failure_kind == "blocked"
+        # Nothing was sent, so neither case needs a manual resolve.
+        assert journal.previous_result(TARGET) is None
 
 
 def test_cli_style_one_initial_goto_then_same_view_checks(live_shape, tmp_path):
@@ -277,7 +277,11 @@ def test_same_article_cannot_authorize_changed_controls(live_shape, tmp_path, ca
     assert not result.success and result.failure_kind == ("ambiguous" if case == "replacement" else "blocked")
     assert page.submissions == 0 and page.gotos == []
     with ActionJournal(path, "synthetic") as journal:
-        assert journal.previous_result(TARGET).failure_kind == result.failure_kind
+        if case == "replacement":
+            # The click was already entered: the outcome is uncertain and stays held.
+            assert result.submitted is True and journal.previous_result(TARGET).failure_kind == "ambiguous"
+        else:
+            assert result.submitted is False and journal.previous_result(TARGET) is None
     assert core._verified_post_action is None
 
 

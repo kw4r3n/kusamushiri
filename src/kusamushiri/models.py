@@ -119,6 +119,10 @@ class PostActionResult:
     rate_limit_endpoint: str | None = None
     view_reuse_invalid: bool = False
     http_failure: HttpFailure | None = None
+    # Fail-closed default: only a result positively proven unsent may be resumed without manual review.
+    submitted: bool = True
+    # X positively reported the target post as already deleted; nothing was sent and nothing is left to do.
+    already_deleted: bool = False
 
 
 @dataclass(slots=True, frozen=True)

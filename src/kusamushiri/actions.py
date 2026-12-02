@@ -1,9 +1,10 @@
+import json
 import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NoReturn
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from playwright.sync_api import Locator, Page, Request, Response
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -265,6 +266,7 @@ class ActionEvidence:
     identity_check: Callable[[], bool] = lambda: True
     identity_failed: bool = False
     control_failed: bool = False
+    already_deleted: bool = False
     prepare_control: Callable[[Locator, str], Callable[[], None]] = lambda locator, _: locator.click
 
     def phase(self, phase: str) -> None:
@@ -315,6 +317,164 @@ class CachedTargetChangedError(TargetPostUnavailableError):
     """A positively unsent target can no longer be revalidated without a reload."""
 
 
+class TargetPostDeletedError(TargetPostUnavailableError):
+    """X positively reported that the target post no longer exists."""
+
+
+_TARGET_READ_PATH = re.compile(r"/i/api/graphql/[A-Za-z0-9_-]+/(TweetDetail|TweetResultByRestId)")
+_DELETED_ERROR_CODES = frozenset({34, 144})
+_DELETED_ERROR_MESSAGES = ("No status found with that ID", "Sorry, that page does not exist")
+_DELETED_TOMBSTONE_TEXTS = ("was deleted by the post author", "was deleted by the tweet author")
+_MAX_TARGET_READ_BYTES = 2_097_152
+
+
+def _is_target_read_response_for_post(response: Response, post_id: str) -> bool:
+    """Whether the response is a GET of TweetDetail/TweetResultByRestId for exactly this post."""
+    try:
+        parsed = urlparse(response.url)
+        method = getattr(getattr(response, "request", None), "method", "GET")
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in {"x.com", "www.x.com", "twitter.com"}:
+            return False
+        if not isinstance(method, str) or method.upper() != "GET":
+            return False
+        match = _TARGET_READ_PATH.fullmatch(parsed.path.rstrip("/"))
+        raw = parse_qs(parsed.query).get("variables")
+        if match is None or not raw:
+            return False
+        variables = json.loads(raw[0])
+        if not isinstance(variables, dict):
+            return False
+        key = "focalTweetId" if match.group(1) == "TweetDetail" else "tweetId"
+        return str(variables.get(key, "")) == post_id
+    except Exception:
+        return False
+
+
+def _is_deleted_tombstone(info: object) -> bool:
+    if not isinstance(info, dict):
+        return False
+    if info.get("type") == "Deleted":
+        return True
+    for key in ("richText", "text"):
+        holder = info.get(key)
+        text = holder.get("text") if isinstance(holder, dict) else holder
+        if isinstance(text, str) and (
+            any(phrase in text.lower() for phrase in _DELETED_TOMBSTONE_TEXTS) or "作成者によって削除されました" in text
+        ):
+            return True
+    return False
+
+
+def _has_live_tweet(data: object, post_id: str, depth: int = 0) -> bool:
+    if depth > 20:
+        return False
+    if isinstance(data, dict):
+        if data.get("rest_id") == post_id and (
+            data.get("__typename") in {"Tweet", "TweetWithVisibilityResults"} or isinstance(data.get("legacy"), dict)
+        ):
+            return True
+        return any(_has_live_tweet(value, post_id, depth + 1) for value in data.values())
+    if isinstance(data, list):
+        return any(_has_live_tweet(value, post_id, depth + 1) for value in data)
+    return False
+
+
+def _is_deleted_tweet_result(tweet_result: object) -> bool:
+    if not isinstance(tweet_result, dict):
+        return False
+    typename = tweet_result.get("__typename")
+    if typename == "TweetUnavailable" and tweet_result.get("reason") == "Deleted":
+        return True
+    return typename == "TweetTombstone" and _is_deleted_tombstone(tweet_result.get("tombstone"))
+
+
+def _errors_prove_deleted(errors: object) -> bool:
+    if not isinstance(errors, list) or not errors or not all(isinstance(item, dict) for item in errors):
+        return False
+    for item in errors:
+        extensions = item.get("extensions")
+        codes = [item.get("code"), extensions.get("code") if isinstance(extensions, dict) else None]
+        codes = [code for code in codes if code is not None]
+        if any(isinstance(code, bool) or not isinstance(code, int) or code not in _DELETED_ERROR_CODES for code in codes):
+            return False
+        message = item.get("message")
+        if not codes and not (isinstance(message, str) and any(text in message for text in _DELETED_ERROR_MESSAGES)):
+            return False
+    return True
+
+
+def _focal_entry_is_deleted(data: object, post_id: str) -> bool:
+    if not isinstance(data, dict):
+        return False
+    conversation = data.get("threaded_conversation_with_injections_v2")
+    instructions = conversation.get("instructions") if isinstance(conversation, dict) else None
+    for instruction in instructions if isinstance(instructions, list) else []:
+        entries = instruction.get("entries") if isinstance(instruction, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            content = entry.get("content")
+            items = content.get("items") if isinstance(content, dict) else None
+            candidates = [(entry.get("entryId"), content)]
+            candidates += [(item.get("entryId"), item.get("item")) for item in items if isinstance(item, dict)] \
+                if isinstance(items, list) else []
+            for entry_id, node in candidates:
+                if entry_id != f"tweet-{post_id}" or not isinstance(node, dict):
+                    continue
+                item_content = node.get("itemContent")
+                if not isinstance(item_content, dict):
+                    continue
+                if (item_content.get("itemType") == "TimelineTombstone" or item_content.get("__typename") == "TimelineTombstone") \
+                        and _is_deleted_tombstone(item_content.get("tombstoneInfo")):
+                    return True
+                tweet_results = item_content.get("tweet_results")
+                if isinstance(tweet_results, dict) and _is_deleted_tweet_result(tweet_results.get("result")):
+                    return True
+    return False
+
+
+def _is_deleted_graphql_body(body: object, post_id: str) -> bool:
+    if not isinstance(body, dict):
+        return False
+    data = body.get("data")
+    if _has_live_tweet(data, post_id):
+        return False
+    if _errors_prove_deleted(body.get("errors")) or _focal_entry_is_deleted(data, post_id):
+        return True
+    box = data.get("tweetResult") if isinstance(data, dict) else None
+    return isinstance(box, dict) and _is_deleted_tweet_result(box.get("result"))
+
+
+def _response_ready_for_body(response: Response) -> bool:
+    request = getattr(response, "request", None)
+    if isinstance(request, Request):
+        timing = getattr(request, "timing", None)
+        if isinstance(timing, dict) and timing.get("responseEnd", -1) < 0:
+            return False
+        if getattr(request, "failure", None):
+            return False
+    return True
+
+
+def _is_deleted_target_response(response: Response, post_id: str) -> bool:
+    if response.status in {404, 410}:
+        return True
+    if response.status != 200:
+        return False
+    try:
+        headers = getattr(response, "headers", None)
+        if isinstance(headers, dict):
+            content_type = headers.get("content-type")
+            if isinstance(content_type, str) and "json" not in content_type.lower():
+                return False
+            length = headers.get("content-length")
+            if isinstance(length, str) and length.isdigit() and int(length) > _MAX_TARGET_READ_BYTES:
+                return False
+        return _is_deleted_graphql_body(response.json(), post_id)
+    except Exception:
+        return False
+
+
 def _open_target_article(page: Page, post_url: str, *, diagnostics: NetworkDiagnostics | None = None,
                          reuse_view: PendingView | None = None) -> Locator:
     """Open the post page and wait for its own article."""
@@ -326,20 +486,52 @@ def _open_target_article(page: Page, post_url: str, *, diagnostics: NetworkDiagn
             diagnostics.view_reused()
         return article
     rate_limited: list[Response] = []
+    target_reads: list[Response] = []
+    checked: set[int] = set()
+    post_id = extract_post_id(post_url)
+    deleted_message = tr("このポストはすでに削除されています。")
 
-    def record_rate_limit(response: Response) -> None:
+    def record_response(response: Response) -> None:
+        # Metadata only: a body is never read inside the event callback.
         if is_rate_limit_response(response.url, response.status):
             rate_limited.append(response)
+        if response.status in {200, 404, 410} and _is_target_read_response_for_post(response, post_id):
+            target_reads.append(response)
 
-    page.on("response", record_rate_limit)
+    def check_deleted() -> None:
+        for response in list(target_reads):
+            if id(response) in checked or (response.status == 200 and not _response_ready_for_body(response)):
+                continue
+            checked.add(id(response))
+            if _is_deleted_target_response(response, post_id):
+                raise TargetPostDeletedError(deleted_message)
+
+    page.on("response", record_response)
     try:
         if diagnostics is not None:
             diagnostics.navigation()
         navigation = page.goto(post_url, timeout=NAVIGATION_TIMEOUT_MS)
-        if navigation is not None and navigation.status in {401, 403, 404, 410}:
+        if navigation is not None and navigation.status in {404, 410}:
+            raise TargetPostDeletedError(deleted_message)
+        if navigation is not None and navigation.status in {401, 403}:
             raise TargetPostUnavailableError(f"HTTP {navigation.status}: target unavailable")
-        article.wait_for(state="visible", timeout=NAVIGATION_TIMEOUT_MS)
+        check_deleted()
+        if isinstance(page, Page):
+            # Poll so a deleted-post answer is noticed in under a second, not after the full timeout.
+            deadline = time.monotonic() + NAVIGATION_TIMEOUT_MS / 1000
+            while True:
+                remaining_ms = (deadline - time.monotonic()) * 1000
+                try:
+                    article.wait_for(state="visible", timeout=max(1.0, min(500.0, remaining_ms)))
+                    break
+                except PlaywrightTimeoutError:
+                    check_deleted()
+                    if time.monotonic() >= deadline:
+                        raise
+        else:
+            article.wait_for(state="visible", timeout=NAVIGATION_TIMEOUT_MS)
     except PlaywrightTimeoutError as error:
+        check_deleted()
         # X stops showing posts after many actions in a short time; say so instead of dumping the locator.
         if rate_limited:
             raise TargetPostUnavailableError(
@@ -352,7 +544,7 @@ def _open_target_article(page: Page, post_url: str, *, diagnostics: NetworkDiagn
             tr("ポストが表示されませんでした。削除済み・非公開か、X の利用制限の可能性があります。時間をおいて再試行してください。")
         ) from error
     finally:
-        page.remove_listener("response", record_rate_limit)
+        page.remove_listener("response", record_response)
     return article
 
 
@@ -414,6 +606,18 @@ def execute_post_action(
             # DOM changes alone can be optimistic. The batch requires a receipt
             # for the actual mutation before recording a confirmed success.
             success = False
+        already_deleted = (
+            not success
+            and evidence.already_deleted
+            and not evidence.submitted
+            and not requests
+            and not evidence.cancelled
+            and not evidence.blocked
+            and not any(response.status in {401, 403} for response in responses)
+        )
+        if already_deleted:
+            # X itself reports the post gone: nothing was sent and nothing is left to do.
+            success, error_message = True, None
         if (not success and not evidence.submitted and not requests and not evidence.cancelled and not evidence.blocked
                 and (isolation_pending() or any(response.status in {420, 429} and not rate_limit_blocking(response)
                                                for response in responses))):
@@ -508,7 +712,8 @@ def execute_post_action(
         result = PostActionResult(target, action_label, success, error_message, kind, retry_after,
                                   deferred=deferred, rate_limit_scope=rate_scope, rate_limit_endpoint=rate_endpoint,
                                   view_reuse_invalid=evidence.view_reuse_invalid,
-                                  http_failure=failure_evidence if not success else None)
+                                  http_failure=failure_evidence if not success else None,
+                                  submitted=evidence.submitted or bool(requests), already_deleted=already_deleted)
         if diagnostics is not None:
             diagnostics.outcome(result, requests, submitted=evidence.submitted, graphql_code88=graphql_code88)
         return result
@@ -638,6 +843,11 @@ def _toggle_off_post(
             return False, error_message
         logger.info("Completed %s: %s", action_name, post_url)
         return True, None
+    except TargetPostDeletedError as error:
+        if evidence is not None:
+            evidence.already_deleted = True
+        logger.info("Skipping already-deleted post: %s", post_url)
+        return False, str(error)
     except TargetPostUnavailableError as error:
         if evidence is not None:
             evidence.transient_before_submission = isinstance(error.__cause__, PlaywrightTimeoutError)
@@ -774,6 +984,11 @@ def delete_post(
         logger.warning("%s URL=%s", message, post_url)
         return False, message
 
+    except TargetPostDeletedError as error:
+        if _evidence is not None:
+            _evidence.already_deleted = True
+        logger.info("Skipping already-deleted post: %s", post_url)
+        return False, str(error)
     except TargetPostUnavailableError as error:
         if _evidence is not None:
             _evidence.transient_before_submission = isinstance(error.__cause__, PlaywrightTimeoutError)

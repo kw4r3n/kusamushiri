@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 from test_batch_improvements import scenario as _scenario  # noqa: F401 - reused fixture
 from test_network_diagnostics import Clock, Request, Response
-from test_retry import ActionPage, target
+from test_retry import ActionPage, FakeCore, target
 
 from kusamushiri import actions
 from kusamushiri.http_failures import http_failure
@@ -121,13 +121,40 @@ def test_unsent403_stops_and_holds_blocked_without_mutation_or_retry(scenario, t
     assert not results[0].deferred
     waits.assert_not_called()
     with ActionJournal(journal.path, "test") as reopened:
-        assert reopened.entries[reopened.key(target())] == "blocked"
-        assert reopened.previous_result(target()).failure_kind == "blocked"
-        assert reopened.previous_result(target()).attempts == 0
+        # Nothing was sent, so the item stays resumable instead of needing a manual resolve.
+        assert results[0].submitted is False
+        assert reopened.entries[reopened.key(target())] == "pending"
+        assert reopened.previous_result(target()) is None
     summaries = diagnostic_summary(events)
     assert summaries["http_errors"][0]["status"] == 403
     assert summaries["http_errors"][0]["http_role"] == role
     assert summaries["http_errors"][0]["operation_sha256"]
+
+
+def test_unsent401_stops_as_auth_but_stays_resumable(scenario, tmp_path):
+    core, page, context, clock, events, emit = scenario
+    page.on_navigate = lambda: emit(GRAPH + "TweetDetail", 401)
+    journal = ActionJournal(tmp_path / "journal.json", "test")
+    results = run_post_actions(core, [target(), target(2)], 0, RetryPolicy(), journal=journal,
+                               wait_for_cancel=Mock(side_effect=AssertionError("401 must not wait/retry")))
+    assert len(results) == 1 and results[0].failure_kind == "auth" and results[0].submitted is False
+    assert not page.clicks and core.last_action_batch_summary["stop_reason"] == "auth"
+    with ActionJournal(journal.path, "test") as reopened:
+        assert reopened.entries[reopened.key(target())] == "pending"
+        assert reopened.previous_result(target()) is None
+
+
+def test_sent_mutation403_is_still_held_blocked_in_the_journal(monkeypatch, tmp_path):
+    page = ActionPage(status=403)
+    sent = actions.execute_post_action(page, target(), lambda owner, selectors: owner.locator(selectors[0]))
+    assert sent.failure_kind == "blocked" and sent.submitted is True
+    core = FakeCore(monkeypatch)
+    core.behavior = lambda item: sent
+    journal = ActionJournal(tmp_path / "journal.json", "test")
+    run_post_actions(core, [target(), target(2)], 0, RetryPolicy(), journal=journal)
+    with ActionJournal(journal.path, "test") as reopened:
+        assert reopened.entries[reopened.key(target())] == "blocked"
+        assert reopened.previous_result(target()).failure_kind == "blocked"
 
 
 def test_direct_mutation403_is_held_without_claiming_login_failed():

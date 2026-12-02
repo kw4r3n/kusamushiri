@@ -434,8 +434,15 @@ to restore the signed-in identity, and one `DeleteTweet` /
 `DeleteRetweet` / `UnfavoriteTweet` POST at the confirmation click. Query IDs and chunk names are not
 used, so routine X builds keep working; a renamed or newly required dependency stops the batch.
 
-Under `enforce`, an item that fails before its mutation is sent is held as blocked and the batch stops,
-because a missing dependency cannot be told apart from a real failure (an already-deleted post stops it too).
+Under `enforce`, an item that fails transiently before its mutation is sent (for example a page-load timeout)
+is retried normally up to `max_retries`; when the allowlist aborted requests, the error also points at
+`diagnostics --summary`. A non-retryable failure before sending (such as a missing menu) stops the batch as
+blocked, but because nothing was sent the item stays pending in the action journal and the next run resumes
+it without a manual `resolve`. Results after a send (`ambiguous` / `inflight`) and previously saved
+`blocked` / `auth` receipts are still held until you verify on X and `resolve` them. A post that X itself
+reports as already deleted (HTTP 404/410, or a deleted answer to `TweetDetail` / `TweetResultByRestId` for
+that exact post) is skipped, never held; deleted posts are also added to `deleted-posts.json`. Protected,
+suspended, rate-limited or unreadable answers are not treated as deleted.
 `diagnostics --summary` lists `traffic` counts by decision, rule and host class. Blocking telemetry makes
 the session's traffic unlike a normal browser; how X treats that is unknown. A bounded live-account
 trial confirmed 88 deletes. Completing a later `Viewer` identity refresh remains unverified because

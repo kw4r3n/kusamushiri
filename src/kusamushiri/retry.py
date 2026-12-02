@@ -458,7 +458,10 @@ def _run_post_actions(
                     if retries > 0:
                         _state.retries += 1
                     if journal is not None:
-                        journal.record(target, "success" if result.success else result.failure_kind)
+                        # A blocked/auth stop that positively sent nothing stays resumable; sent or uncertain results are held.
+                        journal.record(target, "success" if result.success
+                                       else "pending" if not result.submitted and result.failure_kind in {"blocked", "auth"}
+                                       else result.failure_kind, count_completion=not result.already_deleted)
                     if (
                         not result.success
                         and result.failure_kind == "retryable"
@@ -490,7 +493,9 @@ def _run_post_actions(
                         )
                     ):
                         break
-            if result.success and result.attempts > 0:
+            if result.already_deleted:
+                emit(tr("削除済みのポストをスキップしました: {url}", url=target.url))
+            if result.success and result.attempts > 0 and not result.already_deleted:
                 completed_since_pause += 1
             results.append(result)
             seen[key] = result
@@ -534,7 +539,7 @@ def run_post_actions(
 
     def summary() -> dict[str, object]:
         failed = sum(not result.success for result in state.results)
-        skipped = sum(result.success and result.attempts == 0 for result in state.results)
+        skipped = sum(result.success and (result.attempts == 0 or result.already_deleted) for result in state.results)
         held = sum(not result.success and result.attempts == 0 for result in state.results)
         return {"total": len(targets), "successes": len(state.results) - failed, "skipped": skipped,
                 "failed": failed, "unprocessed": len(targets) - len(state.results), "deferrals": state.deferrals,

@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Skip posts X itself reports as already deleted (HTTP 404/410, or a deleted `TweetDetail` /
+  `TweetResultByRestId` answer for that exact post) instead of waiting out the 30 s page timeout and
+  stopping the batch. Skipped deleted posts are recorded in `deleted-posts.json`, count as skipped in the
+  summary and do not trigger the periodic pause. Protected, suspended, rate-limited or unreadable answers
+  are never treated as deleted.
+
+- Stop requiring a manual `resolve` after a failure that sent nothing. A `blocked`/`auth` stop before the
+  delete request is now recorded as `pending` and resumes on the next run, and under
+  `traffic_policy = "enforce"` a transient pre-send failure (e.g. a page-load timeout) is retried up to
+  `max_retries` instead of being held as blocked. Results after a send and already saved `blocked`/`auth`
+  receipts are still held.
+
 - Fix two stale test-suite failures: the unfollow DOM test now expects the
   observed-receipt policy (DOM-only completion is uncertain), and the suite
   trusts the developer's global mise config so the node init-script test

@@ -1026,7 +1026,8 @@ class XDeleterCore:
         verified = self._verified_post_action
         if verified is not None and not verified.begin(target):
             return PostActionResult(target, actions.action_label_for(target.kind), False,
-                                    tr("一投稿の実行範囲は使用済みか、対象が一致しません。再送しません。"), "blocked")
+                                    tr("一投稿の実行範囲は使用済みか、対象が一致しません。再送しません。"), "blocked",
+                                    submitted=False)
         diagnostics = self._browser.diagnostics
         with diagnostics.operation(target):
             self._browser.ancillary_isolation.begin_operation((target.kind, target.url))
@@ -1059,12 +1060,18 @@ class XDeleterCore:
                                         diagnostics=diagnostics, reuse_view=reuse, on_target_loaded=record_loaded,
                                         identity_check=verified.can_submit if verified is not None else lambda: self._resume_identity(target),
                                         prepare_control=verified.prepare_control if verified is not None else lambda locator, _: locator.click)
-            if traffic.enforcing and not result.success and not result.deferred and traffic.mutations == 0 \
-                    and result.failure_kind not in {"auth", "ambiguous"}:
-                # Unsent failure while the allowlist aborted requests: a missing dependency is
-                # indistinguishable from a real failure, so hold the item and stop.
-                result = replace(result, failure_kind="blocked", retry_after_seconds=None, error_message=tr(
-                    "許可リストで止めた通信が原因の可能性があるため、送信せず停止しました。diagnostics --summary の traffic を確認してください。"))
+            if traffic.enforcing and not result.success and not result.deferred and not result.submitted \
+                    and traffic.mutations == 0:
+                if result.failure_kind == "retryable":
+                    # Transient unsent failure: keep it retryable; only point at the allowlist when it aborted requests.
+                    if traffic.blocked > 0:
+                        hint = tr("許可リストで止めた通信が原因の可能性があります。diagnostics --summary の traffic を確認してください。")
+                        result = replace(result, error_message=f"{result.error_message} {hint}" if result.error_message else hint)
+                elif result.failure_kind == "permanent":
+                    # A missing dependency is indistinguishable from a permanent failure: stop the batch
+                    # without marking the unsent item permanently failed.
+                    result = replace(result, failure_kind="blocked", retry_after_seconds=None, error_message=tr(
+                        "許可リストで止めた通信が原因の可能性があるため、送信せず停止しました。diagnostics --summary の traffic を確認してください。"))
             if result.view_reuse_invalid:
                 self.request_cancel()
             if result.deferred and self._defer_rate_limit_stop and target.kind == "post" and self._rate_limits_reusable and loaded is not None:

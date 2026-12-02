@@ -20,7 +20,7 @@ Immediately before each click, the same browser session, command thread, page, m
 
 The chosen element, its root and its visible dialog ancestors are pinned. The click goes to that element handle, not to a re-resolved selector. Any duplicate, nested, foreign or replaced control, or any change of dialog, stops the action. A prepared click and a scope are single-use. There is no automatic retry or cooldown, so `max_retries` and `max_cooldowns` are forced to 0. The soft budget is 30 seconds. It is not a hard process limit. Cancel, rate limits and holds fail closed.
 
-Results go through the existing `ActionJournal`. `ambiguous` (unknown outcome), `inflight`, `success` and `blocked` entries are never replayed automatically. The GUI retry only offers `retryable` failures. Do not work around an ambiguous result by rerunning or deleting the record. Check the real state on X first.
+Results go through the existing `ActionJournal`. `ambiguous` (unknown outcome), `inflight` and `success` entries, and `blocked`/`auth` entries for a mutation that was or may have been sent, are never replayed automatically. A `blocked`/`auth` stop that positively sent nothing is recorded as `pending`, so the item can run again without a manual `resolve`. The GUI retry only offers `retryable` failures. Do not work around an ambiguous result by rerunning or deleting the record. Check the real state on X first.
 
 ## Delete item labels
 

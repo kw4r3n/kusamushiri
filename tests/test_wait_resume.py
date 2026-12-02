@@ -554,7 +554,8 @@ def test_fresh_ordinary_batch_binds_account_and_checks_each_mutation(monkeypatch
     results = run_post_actions(core, [target(), target(2)], 0, RetryPolicy(), journal=journal)
     assert len(results) == 1 and results[0].failure_kind == "blocked"
     assert not any("confirmationSheetConfirm" in click for click in page.clicks)
-    assert journal.viewer == "tester" and journal.entries["post:1"] == "blocked"
+    assert journal.viewer == "tester" and results[0].submitted is False
+    assert journal.entries["post:1"] == "pending" and journal.previous_result(target()) is None
 
 
 def test_legacy_receipts_need_explicit_verified_account(monkeypatch, tmp_path):

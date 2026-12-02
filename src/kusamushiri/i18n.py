@@ -614,9 +614,14 @@ ENGLISH: Final[dict[str, str]] = {
         "Stopped without sending: a request blocked by the traffic allowlist may be the cause. "
         "Check traffic in diagnostics --summary."
     ),
+    "許可リストで止めた通信が原因の可能性があります。diagnostics --summary の traffic を確認してください。": (
+        "A request blocked by the traffic allowlist may be the cause. Check traffic in diagnostics --summary."
+    ),
     "操作前のsession・対象投稿・アカウント照合を確認できないため、送信せず停止しました。": (
         "Stopped without sending: the session, target post and account could not be verified before the action."
     ),
+    "このポストはすでに削除されています。": "This post has already been deleted.",
+    "削除済みのポストをスキップしました: {url}": "Skipped an already-deleted post: {url}",
     "操作対象のメニューまたは確認ボタンを一意に照合できないため停止しました。": (
         "Stopped: the menu item or confirmation button could not be matched uniquely."
     ),

@@ -8,7 +8,7 @@ import pytest
 from test_network_diagnostics import SECRET, Clock, attach_action, by_event
 from test_retry import ActionLocator, ActionPage, target
 
-from kusamushiri import cli
+from kusamushiri import actions, cli
 from kusamushiri.models import RetryPolicy
 from kusamushiri.network_diagnostics import NetworkDiagnostics, diagnostic_summary, sanitize_event
 from kusamushiri.recipe import RecipeError, format_recipe, parse_recipe
@@ -29,6 +29,9 @@ class Context:
         self.fail_install = fail_install
         self.pages = [Mock(), Mock()]
         self.handler = None
+
+    def set_offline(self, offline):
+        self.offline = offline
 
     def route(self, matcher, handler):
         if self.fail_install:
@@ -239,7 +242,7 @@ def enforced_core(*, ready=True):
     return core, page, traffic, events
 
 
-def test_unsent_failure_under_enforce_is_held_blocked_without_click(monkeypatch):
+def test_unsent_timeout_under_enforce_stays_retryable_with_allowlist_hint(monkeypatch):
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
     core, page, traffic, events = enforced_core()
@@ -252,9 +255,32 @@ def test_unsent_failure_under_enforce_is_held_blocked_without_click(monkeypatch)
     with core.post_action_retry_scope():
         assert traffic.enforcing
         result = core.execute_post_action(target())
-    assert not result.success and result.failure_kind == "blocked" and not result.deferred
-    assert "diagnostics --summary" in (result.error_message or "") and not page.clicks
+    assert not result.success and result.failure_kind == "retryable" and not result.deferred
+    assert result.submitted is False and "diagnostics --summary" in (result.error_message or "") and not page.clicks
     assert not traffic.active
+
+
+def test_unsent_timeout_without_blocked_requests_has_no_allowlist_hint(monkeypatch):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    core, page, traffic, events = enforced_core()
+
+    def unavailable(*args, **kwargs):
+        raise PlaywrightTimeoutError("synthetic target unavailable")
+
+    monkeypatch.setattr(ActionLocator, "wait_for", unavailable)
+    with core.post_action_retry_scope():
+        result = core.execute_post_action(target())
+    assert result.failure_kind == "retryable" and "diagnostics --summary" not in (result.error_message or "")
+
+
+def test_unsent_permanent_failure_under_enforce_is_blocked_without_click(monkeypatch):
+    core, page, traffic, events = enforced_core()
+    monkeypatch.setattr(actions, "delete_post", lambda *a, **k: (False, "synthetic missing menu"))
+    with core.post_action_retry_scope():
+        result = core.execute_post_action(target())
+    assert not result.success and result.failure_kind == "blocked" and result.submitted is False
+    assert "diagnostics --summary" in (result.error_message or "") and not page.clicks
 
 
 def test_success_under_enforce_is_unchanged():
@@ -287,7 +313,30 @@ def test_config_roundtrip_precedence_and_invalid_mode(tmp_path):
             parse_recipe({"delete": {"traffic_policy": invalid}}, path)
 
 
-def test_blocked_dependency_stops_batch_and_keeps_items_pending(monkeypatch, tmp_path):
+def test_transient_timeout_under_enforce_retries_and_then_succeeds(monkeypatch, tmp_path):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    from kusamushiri.progress import ActionJournal
+    from kusamushiri.retry import run_post_actions
+
+    core, page, traffic, _ = enforced_core()
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise PlaywrightTimeoutError("synthetic target unavailable")
+
+    monkeypatch.setattr(ActionLocator, "wait_for", flaky)
+    first = target()
+    journal = ActionJournal(tmp_path / "receipts.json", "synthetic")
+    results = run_post_actions(core, [first], 0, RetryPolicy(traffic_policy="enforce", max_retries=1, initial_delay_seconds=1.0),
+                               journal=journal, wait_for_cancel=lambda seconds: False)
+    assert len(results) == 1 and results[0].success and results[0].attempts == 2
+    assert journal.entries[journal.key(first)] == "success"
+
+
+def test_persistent_timeout_under_enforce_stops_at_retry_limit_and_stays_resumable(monkeypatch, tmp_path):
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
     from kusamushiri.progress import ActionJournal
@@ -301,10 +350,29 @@ def test_blocked_dependency_stops_batch_and_keeps_items_pending(monkeypatch, tmp
     monkeypatch.setattr(ActionLocator, "wait_for", unavailable)
     first, second = target(), target(2)
     journal = ActionJournal(tmp_path / "receipts.json", "synthetic")
+    results = run_post_actions(core, [first, second], 0,
+                               RetryPolicy(traffic_policy="enforce", max_retries=1, initial_delay_seconds=1.0),
+                               journal=journal, wait_for_cancel=lambda seconds: False)
+    assert [r.failure_kind for r in results] == ["retryable"] and results[0].attempts == 2 and not page.clicks
+    assert core.last_action_batch_summary["stop_reason"] == "retry_limit"
+    assert journal.previous_result(first) is None
+    assert journal.entries.get(journal.key(second)) in (None, "pending")
+
+
+def test_unsent_blocked_dependency_stops_batch_but_stays_resumable(monkeypatch, tmp_path):
+    from kusamushiri.progress import ActionJournal
+    from kusamushiri.retry import run_post_actions
+
+    core, page, traffic, _ = enforced_core()
+    monkeypatch.setattr(actions, "delete_post", lambda *a, **k: (False, "synthetic missing menu"))
+    first, second = target(), target(2)
+    journal = ActionJournal(tmp_path / "receipts.json", "synthetic")
     results = run_post_actions(core, [first, second], 0, RetryPolicy(traffic_policy="enforce"), journal=journal,
                                wait_for_cancel=lambda seconds: False)
-    assert [r.failure_kind for r in results] == ["blocked"] and not page.clicks
+    assert [r.failure_kind for r in results] == ["blocked"] and not page.clicks and results[0].attempts == 1
+    assert results[0].submitted is False and "diagnostics --summary" in (results[0].error_message or "")
     assert core.last_action_batch_summary["stop_reason"] == "blocked"
+    assert journal.entries[journal.key(first)] == "pending" and journal.previous_result(first) is None
     assert journal.entries.get(journal.key(second)) in (None, "pending")
 
 
