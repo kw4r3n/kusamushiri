@@ -839,6 +839,12 @@ def test_single_screen_keeps_filters_and_actions_accessible(window, qtbot, langu
         QApplication.processEvents()
         assert view.width() == 980
         assert view.settings_scroll.horizontalScrollBar().maximum() == 0
+        details_group = view.details_container.parentWidget()
+        details_group.setChecked(True)
+        QApplication.processEvents()
+        assert view.settings_scroll.horizontalScrollBar().maximum() == 0
+        details_group.setChecked(False)
+        QApplication.processEvents()
         view.settings_scroll.ensureWidgetVisible(view.collect_button)
         QApplication.processEvents()
         assert view.rect().contains(view.collect_button.mapTo(view, view.collect_button.rect().bottomRight()))

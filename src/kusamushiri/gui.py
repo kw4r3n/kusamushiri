@@ -579,12 +579,15 @@ class XDeleterWindow(QMainWindow):
         layout.addWidget(self.since_date_input, 6, 1)
         layout.addWidget(self.until_date_checkbox, 7, 0)
         layout.addWidget(self.until_date_input, 7, 1)
-        layout.addWidget(self.older_than_checkbox, 8, 0)
+        # One row spanning both columns so the narrow rail never has to widen for it.
+        self.older_than_days_input.setFixedWidth(84)
         relative_layout = QHBoxLayout()
+        relative_layout.setSpacing(6)
+        relative_layout.addWidget(self.older_than_checkbox)
         relative_layout.addWidget(self.older_than_days_input)
         relative_layout.addWidget(QLabel(tr("日より前のみ")))
         relative_layout.addStretch(1)
-        layout.addLayout(relative_layout, 8, 1)
+        layout.addLayout(relative_layout, 8, 0, 1, 2)
         layout.addWidget(QLabel(tr("取得上限件数")), 9, 0, 1, 2)
         layout.addWidget(self.max_posts_input, 10, 0, 1, 2)
         layout.addWidget(self.collect_button, 11, 0, 1, 2)
@@ -610,6 +613,10 @@ class XDeleterWindow(QMainWindow):
         self.min_likes_input.setRange(0, 2_147_483_647)
         self.min_replies_input = QSpinBox()
         self.min_replies_input.setRange(0, 2_147_483_647)
+        # The 10-digit range makes the default minimum width too wide for two side by side.
+        for spin in (self.min_likes_input, self.min_replies_input):
+            spin.setMinimumWidth(80)
+            spin.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.include_keywords_input = QLineEdit()
         self.include_keywords_input.setPlaceholderText(tr("例: 懸賞, キャンペーン"))
         self.include_keywords_input.setToolTip(
