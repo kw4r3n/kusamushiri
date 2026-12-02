@@ -8,8 +8,10 @@ per-build capsule of query hashes and static chunks. X ships frontend builds oft
 fail-closed per-build capsule would stop every batch after each build until it was
 re-derived, which defeats the goal of stable long batches. The trade-off is explicit:
 admission is broader than the capsule below (any `x.com` / `*.twimg.com` script, style
-or font), and a renamed or newly required dependency still stops the batch. Unsent
-failures under `enforce` are held as blocked; nothing is retried or fabricated.
+or font), and a renamed or newly required dependency still stops the batch. Under `enforce`,
+a transient failure before any send is retried up to `max_retries`; a non-retryable one stops the
+batch as blocked but the item stays `pending` (resumable), and a post X reports as already deleted
+is skipped. Nothing is fabricated.
 
 The candidate set came from the retained 49-success traces: 52 target loads issued about
 40 requests each. Two per-load ancillary GETs (`CreatorStudioTabBarItemQuery`,

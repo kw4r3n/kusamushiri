@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Version / バージョン
-      placeholder: v0.3.0
+      placeholder: v0.4.0
     validations:
       required: true
   - type: dropdown
@@ -37,5 +37,7 @@ body:
     id: log
     attributes:
       label: Log excerpt / ログ抜粋
-      description: kusamushiri.log (Linux ~/.local/state/kusamushiri/log, Windows %LOCALAPPDATA%\kusamushiri\Logs)
+      description: |
+        Prefer the sanitized export `kusamushiri-cli diagnostics` over the raw log / 生ログより `kusamushiri-cli diagnostics` の出力を推奨。
+        kusamushiri.log (Linux ~/.local/state/kusamushiri/log, Windows %LOCALAPPDATA%\kusamushiri\Logs)
       render: text

@@ -23,13 +23,13 @@ Qt (PySide6) list before anything is deleted**.
 
 ## Features
 
-- Filter by date range, minimum likes/replies, media presence, replies only, and keywords to include or exclude
+- Filter by date range or "older than N days", minimum likes/replies, media presence, replies only, and keywords to include or exclude
 - Delete regular posts and undo reposts
 - Undo likes: collect the posts on your profile's Likes tab and remove your like from the ones you check
 - Preview the collected list and post text; run only the rows you check
 - Save the checked posts to CSV or JSON as a record before deleting them
 - Load posts from your X data archive to reach old posts that search misses (posts already deleted with this app are skipped; optionally oldest first)
-- Adjustable pacing, prompt cancellation, bounded retries for safe failures, and resume of unprocessed items
+- Adjustable pacing, prompt cancellation, bounded retries for safe failures, resume of unprocessed items, and automatic skipping of posts X reports as already deleted
 - Multiple accounts via separate browser profiles
 - Export an account's following list to CSV (Excel-ready) or JSON
 - Review the accounts you follow (optionally hiding mutual follows) and unfollow only the checked ones
@@ -75,7 +75,7 @@ With pip: `pip install .`, then run `kusamushiri`.
 2. Click **ブラウザ起動＆ログイン** (Start browser & log in) and sign in to X manually in the opened window.
 3. Click **ポストを収集＆プレビュー** (Collect & preview) to list matching posts.
 4. Check the rows to process and click **選択項目を削除/解除** (Delete/undo selected).
-5. If a batch stops, review the details and resume the remaining items; only proven safe failures retry automatically.
+5. If a batch stops, review the details and resume the remaining items. Only proven safe failures retry automatically, failures that sent nothing stay resumable, posts X reports as already deleted are skipped, and only outcomes that may have been sent are held for you to check on X.
 
 Settings, filters, and login state are saved per profile. Profiles and logs live in your
 user data directory (e.g. `%LOCALAPPDATA%\kusamushiri` on Windows, `~/.local/share/kusamushiri` on Linux).
@@ -90,7 +90,7 @@ or rewrites the TOML; the applied values are saved in the GUI profile settings.
 
 - The GUI shows the browser and confirms deletion even with `headless = true` or `confirm = false`.
 - Without `[delete]`, **Enable delete / undo** is off. Enable it explicitly if you want to delete.
-- `older_than_days` becomes an absolute end-date filter on the day of loading; reload the recipe on another day.
+- `older_than_days` loads as a relative "older than N days" period filter and is resolved on the day of collection, so there is no need to reload the recipe on another day.
 - With `archive`, Collect reads that file. Clear **Archive path** to collect from X instead.
 - Relative `archive` / `output_dir` paths resolve beside the TOML. The output directory is the initial location for **Save checked**; lists are not saved automatically.
 - Traffic policy and ancillary rate-limit mode apply before browser startup. Stop the browser before changing them.
@@ -155,8 +155,8 @@ for omitted settings. To make those defaults explicit while retaining your setti
 
 ```nu
 cd /path/to/kusamushiri
-^.venv/bin/python -m kusamushiri.cli update-recipe kusamushiri-omote-post.toml --dry-run
-^.venv/bin/python -m kusamushiri.cli update-recipe kusamushiri-omote-post.toml
+^.venv/bin/python -m kusamushiri.cli update-recipe kusamushiri-cleanup.toml --dry-run
+^.venv/bin/python -m kusamushiri.cli update-recipe kusamushiri-cleanup.toml
 ```
 
 Installed/prebuilt CLI: `kusamushiri-cli update-recipe FILE [--dry-run]` (default file:
@@ -215,9 +215,11 @@ kusamushiri-cli unfollow follows.csv --profile main --headless
 
 - Lists are the same CSV / JSON files the app exports, and profiles are shared with the app.
 - `login` always opens a window; other commands accept `--headless` and stop if the profile is
-  not signed in. Headless runs use Chromium's new headless mode with the installed browser's
-  headed user agent, because X refused some of its own page requests (HTTP403) when the default
-  headless shell named itself `HeadlessChrome`. If a headless run still fails, try it without `--headless`.
+  not signed in. On Linux with Xvfb installed, `--headless` runs a normal (headed) Chromium on an
+  invisible virtual X11 display; otherwise it uses Chromium's new headless mode with the installed
+  browser's headed user agent. Both avoid the default `HeadlessChrome` name, because X refused some
+  of its own page requests (HTTP403) when the default headless shell named itself that.
+  If a headless run still fails, try it without `--headless`.
 - `delete` and `unfollow` ask for confirmation; pass `--yes` for unattended runs. Ctrl+C stops
   after the current item, and a second Ctrl+C aborts. Messages are in Japanese; add `--lang en` for English.
 - New post deletion/undo defaults use a 3-second item interval and a 120-second quiet pause after
@@ -251,6 +253,13 @@ kusamushiri-cli unfollow follows.csv --profile main --headless
 - Authentication/permission errors, permanent failures and uncertain outcomes stop immediately.
   A missing mutation response, server 5xx after submission, or unconfirmed 2xx completion is uncertain
   and never automatically repeated. `--failed-output` includes failed **and unprocessed** rows.
+- A post that X itself reports as already deleted (HTTP 404/410, or a deleted answer to `TweetDetail` /
+  `TweetResultByRestId` for that exact post) is skipped instead of failing; deleted `post` rows are also
+  added to `deleted-posts.json`. Protected, suspended, rate-limited or unreadable answers never count as deleted.
+- Only outcomes that may have been sent stay held (`inflight`, `ambiguous`, and a `blocked` / `auth` /
+  `permanent` result after the delete request was sent). A `blocked` / `auth` stop that sent nothing still
+  halts the batch at once, but the item is recorded as `pending`, so the next run resumes it without a
+  manual `resolve`. Clear a held receipt with `kusamushiri-cli resolve` after checking X.
 - `--dry-run` lists input rows without opening a browser, migrating profiles, writing receipts or
   waiting. Collection, unfollow and last-post jobs continue to stop on HTTP 429.
 - Exit codes: 0 success, 1 some items failed, 2 invalid input, 130 interrupted or stopped by a rate limit.
@@ -285,14 +294,14 @@ The GUI uses per-wait semantics. No user configuration is rewritten.
 
 ### Wait and retry settings
 
-These controls describe the current source/Unreleased changes; an existing prebuilt app does not
-automatically gain them. Verify the executable's `--help`, or use this checkout's source entrypoint.
+These controls are included from v0.4.0; older prebuilt apps do not have them.
+Verify the executable's `--help`, or use this checkout's source entrypoint.
 The commands below assume the source environment has been created and run from the repository.
 Use [examples/delete-tuning.toml](examples/delete-tuning.toml) as a commented starting point:
 copy its keys into the existing single `[delete]` table rather than duplicating the table/keys.
 The example uses 8-second spacing for conservative tuning; the default remains 3 seconds.
 
-Expand **Wait / retry settings** above the preview in the app; values are saved per profile.
+Open **Operations settings** (運用設定) in the app for the wait/retry controls; values are saved per profile.
 The item interval, nine timing controls and the optional ancillary policy are available on `delete` and as overrides on `run`.
 From the repository in Nushell, this is a browser-free preview; replace the input placeholder:
 
@@ -365,8 +374,8 @@ the wizard and GUI. To opt in for one source CLI invocation, add
 `--ancillary-rate-limit-mode isolate-known` to `delete` or `run`. To retain that selection,
 set `ancillary_rate_limit_mode = "isolate-known"` inside the existing `[delete]` table.
 No existing TOML is rewritten and an unchanged wizard recipe remains `global`.
-This Unreleased mode is awaiting independent re-review of its stop/storage corrections.
-Keep previews in `--dry-run`; live activation is withheld pending that review.
+This mode is opt-in and its stop/storage corrections have not had an independent re-review.
+Keep previews in `--dry-run` and try it on a few posts before relying on it.
 
 The opt-in mode quarantines only HTTPS GETs on `x.com` / `twitter.com` at
 `/i/api/graphql/<hash>/ViewerBadgeCounts`, `/i/api/graphql/<hash>/CreatorStudioTabBarItemQuery` and
@@ -414,7 +423,7 @@ A local preview of a reviewed small list in Nushell is:
 uv run kusamushiri-cli delete "reviewed-small.csv" --recipe "kusamushiri-cleanup.toml" --profile "YOUR_PROFILE" --ancillary-rate-limit-mode isolate-known --dry-run
 ```
 
-Keep `--dry-run` while independent re-review is pending. Existing saved diagnostics can be
+Keep `--dry-run` for previews and try the mode on a few posts first. Existing saved diagnostics can be
 exported with `uv run kusamushiri-cli diagnostics | save -f kusamushiri-diagnostic.jsonl`.
 
 ### Traffic allowlist (experimental)
@@ -468,16 +477,16 @@ quota independence, and no requests are routed through another account or addres
 The journal is `action-progress.json` inside `chromium-profile-<profile>`. It contains IDs, action
 kinds, receipt states, a completion counter, cooldown reason and deadline; no cookies, tokens or
 post text. Legacy deleted-ID receipts are honored. `inflight` is written before attempting an action;
-a crash there remains uncertain. A returned unsent rate deferral becomes `pending` and is resumable.
+a crash there remains uncertain. A returned unsent rate deferral, and a `blocked` / `auth` stop that
+positively sent nothing, become `pending` and are resumable.
 An atomic write and local `.lock` protect receipts; do not run an older app concurrently.
 
-Uncertain, authentication and permanent receipts remain held across restarts. After individually
-verifying the item on X and fixing login/permissions as needed, stop all jobs using that profile and
-back up the journal. For a confirmed completed item change only its `kind:postID` entry to `success`;
-for a verified unsubmitted/refused item that you explicitly want to retry, remove only its entry.
-Preserve the cooldown deadline and all other receipts. Never reset the whole journal to retry a batch.
-Remove a crash-left `.lock` only after verifying no job uses the profile; `inflight` still requires
-verification. Corrupt/mismatched journals stop execution before an action. Keep private profiles/logs
+Uncertain receipts, and authentication or permanent failures recorded after a send, remain held across
+restarts. Inspect them offline with `kusamushiri-cli progress --profile NAME`. After verifying the item
+on X, record the result with `kusamushiri-cli resolve` (and `recover` for a crash-left lock); see
+[stop and resume](docs/stop-resume.md). Do not edit the JSON by hand, and never reset the whole
+journal to retry a batch: that would erase the cooldown deadline and every other receipt.
+Corrupt/mismatched journals stop execution before an action. Keep private profiles/logs
 out of bug reports; rate diagnostics log safe endpoint roles, normalized waits and deadlines.
 
 ### Reading a stop at 33 or 66 successes
@@ -520,7 +529,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 HTTP403 alone is reported as `blocked`, with its request role and provenance, rather than
 as proof of expired login. A401 or a bounded JSON error envelope containing only existing
 known authentication/account codes can support the `auth` category. Both categories stop
-and remain held in the journal; this grants no endpoint exemption or automatic retry.
+the batch at once, with no endpoint exemption or automatic retry. When nothing was sent, the item is
+recorded as `pending` and the next run resumes it; a block or auth failure after the delete request
+was sent, and any previously saved `blocked` / `auth` receipt, stays held in the journal.
 Existing `auth` receipts are retained without reclassification or removal.
 Diagnostics also include `identity_status`, `public_operation` and `route_template`
 for exact names/paths in a frozen public catalog. Routing hashes, dynamic path values

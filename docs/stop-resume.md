@@ -1,6 +1,6 @@
 # 停止と復旧 / Stop and resume
 
-この変更を含むソースCLIの手順です。起動済みの旧版プロセスの挙動は変わりません。
+CLIの停止・復旧・再開の手順です。起動済みの旧版プロセスの挙動は変わりません。
 実行中のプロファイルを別プロセスで開いたり、ロックや実行記録を手で消したりしないでください。
 
 ## 待機上限
@@ -53,6 +53,10 @@ uv run kusamushiri-cli resume reviewed.json --profile ACCOUNT --expected-viewer 
 いいね・リポストの成功記録は、明示的な `resume` とGUIの失敗分再試行でスキップに使います。
 通常の `delete`・レシピ実行・GUIの新しいバッチでは古い成功記録を消し、再度いいね・リポストした投稿も解除します。
 結果不明などの保留記録と保存済みの待機期限は、新しいバッチでも保持します。
+Xが削除済みと返した投稿（HTTP 404/410、または同じ投稿IDへの `TweetDetail` / `TweetResultByRestId` の削除済み応答）は
+失敗にせずスキップし、完了として記録します（定期休止の件数には数えません）。
+何も送っていない `blocked` / `auth` の停止は、バッチを直ちに止めますが `pending` として記録するため、
+次回は `resolve` なしでそのまま再開できます。
 所有者情報のない旧記録に既存の結果がある場合、通常のdelete／GUIバッチでは所有者を推測しません。
 `resume --expected-viewer` で明示した期待アカウントを実際のログイン状態と照合してから保存します。
 既にviewerが保存されていれば `--expected-viewer` は省略できます。
@@ -98,7 +102,9 @@ uv run kusamushiri-cli recover --profile ACCOUNT
 uv run kusamushiri-cli progress --profile ACCOUNT
 ```
 
-未解決の `inflight` / `ambiguous` があれば、**先にXで対象投稿・操作の状態を人が確認**してください。
+未解決の `inflight` / `ambiguous`、および削除要求を送った後の `blocked` / `auth` / `permanent`、
+以前の版が保存した `blocked` / `auth` の記録があれば、**先にXで対象投稿・操作の状態を人が確認**してください。
+（何も送っていない停止は最初から `pending` なので、`resolve` は不要です。）
 次のコマンドは確認した結果を記録するだけで、Xには接続しません。期限は保持します。
 
 ```bash

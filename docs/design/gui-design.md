@@ -142,3 +142,13 @@ settings scrolling; the loaded-recipe notice adds a small vertical scroll at the
 larger size. Collection remains fixed below the scrolling overview. The scoped
 GUI, translation, settings, recipe, worker and integration suite passed 231 tests;
 Ruff and Pyright passed. Real X execution was not performed.
+
+## Screenshot refresh for v0.4.0 (2026-12-02)
+
+`gui-desktop.png` (1536×1024, empty state), `gui-populated.png` (1536×1024, five synthetic
+posts) and `gui-compact.png` (980×640) were re-rendered from the current single-screen
+window with Qt `QWidget.grab()` on the offscreen platform, the production Fusion palette,
+Japanese UI, isolated XDG directories and synthetic posts. They replace the earlier captures
+of the pre-rename layout. `gui-concept.png` is unchanged and remains the historical
+layout reference; the older sections above describe superseded layouts. No real X account
+was opened.
