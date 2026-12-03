@@ -32,6 +32,7 @@ from kusamushiri.paths import list_saved_accounts
 DEFAULT_RECIPE_NAME: Final = "kusamushiri.toml"
 DEFAULT_OUTPUT_DIR: Final = "kusamushiri-lists"
 DEFAULT_MAX_POSTS: Final = 50
+MAX_OLDER_THAN_DAYS: Final = 36500
 POST_KIND_FILTERS: Final = ("posts", "reposts", "all", "likes")
 SEARCH_MODES: Final = ("profile", "search")
 MEDIA_FILTERS: Final = ("all", "with_media", "without_media")
@@ -67,7 +68,10 @@ class CollectOptions:
         if self.older_than_days is None:
             return self.until
         # "Older than N days" excludes the day exactly N days ago; until is inclusive.
-        cutoff = today - timedelta(days=self.older_than_days + 1)
+        try:
+            cutoff = today - timedelta(days=self.older_than_days + 1)
+        except OverflowError:
+            cutoff = date.min if self.older_than_days >= 0 else date.max
         return cutoff if self.until is None else min(self.until, cutoff)
 
     def to_request(self, username: str, today: date | None = None) -> CollectRequest:
@@ -95,22 +99,118 @@ class DeleteOptions:
     retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
 
 
-DELETE_ADVANCED_FIELDS = (
-    ("max_retries", "max_retries", int, "additional safe action retries per item (0..20)"),
-    ("retry_delay", "initial_delay_seconds", float, "local retry backoff seconds; 0 disables; server deadline remains"),
-    ("retry_max_delay", "max_delay_seconds", float, "local backoff/cooldown cap; 0 disables local delay, never Retry-After"),
-    ("retry_max_wait", "max_wait_seconds", float, "one required wait cap; 0 stops with deadline retained; total mode is legacy cumulative"),
-    ("wait_limit_mode", "wait_limit_mode", str, "per-wait (default) / total (legacy cumulative budget)"),
-    ("batch_size", "batch_size", int, "new confirmed successes; 0 disables proactive pauses"),
-    ("batch_pause", "batch_pause_seconds", float, "proactive pause seconds; 0 disables"),
-    ("max_cooldowns", "max_cooldowns", int, "fallback cooldowns across the batch; server-directed waits exempt in per-wait mode; 0 disables all (0..20)"),
-    ("cooldown_delay", "cooldown_delay_seconds", float, "fallback cooldown seconds; 0 stops if server deadline is absent"),
-    ("rate_limit_interval", "rate_limit_interval_seconds", float, "post-limit item interval floor in seconds; 0 disables this floor"),
-    ("interval_jitter", "interval_jitter_seconds", float, "random 0..N seconds added to each item interval; 0 disables"),
-    ("ancillary_rate_limit_mode", "ancillary_rate_limit_mode", str, "global / isolate-known; known GETs only"),
-    ("traffic_policy", "traffic_policy", str, "off / report / enforce; post-action allowlist"),
+@dataclass(frozen=True, slots=True)
+class RetryPolicyField:
+    key: str
+    attribute: str
+    kind: type[int] | type[float] | type[str]
+    recipe_note: str
+    cli_help: str
+    choices: tuple[str, ...] | None = None
+
+
+RETRY_POLICY_FIELDS: Final[tuple[RetryPolicyField, ...]] = (
+    RetryPolicyField(
+        "max_retries",
+        "max_retries",
+        int,
+        "additional safe action retries per item (0..20)",
+        "additional safe action retries per item (0..20); unsent rate-limit deferrals do not count",
+    ),
+    RetryPolicyField(
+        "retry_delay",
+        "initial_delay_seconds",
+        float,
+        "local retry backoff seconds; 0 disables; server deadline remains",
+        "local safe-retry backoff start in seconds; 0 disables; server deadlines remain",
+    ),
+    RetryPolicyField(
+        "retry_max_delay",
+        "max_delay_seconds",
+        float,
+        "local backoff/cooldown cap; 0 disables local delay, never Retry-After",
+        "local backoff/cooldown cap in seconds; 0 disables local delays, never server deadlines",
+    ),
+    RetryPolicyField(
+        "retry_max_wait",
+        "max_wait_seconds",
+        float,
+        "one required wait cap; 0 stops with deadline retained; total mode is legacy cumulative",
+        "maximum seconds for ONE required wait; 0 stops with deadline retained; total mode restores cumulative budget",
+    ),
+    RetryPolicyField(
+        "wait_limit_mode",
+        "wait_limit_mode",
+        str,
+        "per-wait (default) / total (legacy cumulative budget)",
+        "per-wait: compare each required wait with --retry-max-wait; total: legacy cumulative budget",
+        choices=("per-wait", "total"),
+    ),
+    RetryPolicyField(
+        "batch_size",
+        "batch_size",
+        int,
+        "new confirmed successes; 0 disables proactive pauses",
+        "confirmed new successes between proactive pauses (0 disables)",
+    ),
+    RetryPolicyField(
+        "batch_pause",
+        "batch_pause_seconds",
+        float,
+        "proactive pause seconds; 0 disables",
+        "proactive pause in seconds; 0 disables, independent of server deadlines",
+    ),
+    RetryPolicyField(
+        "max_cooldowns",
+        "max_cooldowns",
+        int,
+        "fallback cooldowns across the batch; server-directed waits exempt in per-wait mode; 0 disables all (0..20)",
+        "fallback cooldown limit (0..20); per-wait mode exempts server-directed waits; 0 disables all automatic cooldowns",
+    ),
+    RetryPolicyField(
+        "cooldown_delay",
+        "cooldown_delay_seconds",
+        float,
+        "fallback cooldown seconds; 0 stops if server deadline is absent",
+        "fallback cooldown in seconds when server supplies no future deadline; 0 stops instead of retrying",
+    ),
+    RetryPolicyField(
+        "rate_limit_interval",
+        "rate_limit_interval_seconds",
+        float,
+        "post-limit item interval floor in seconds; 0 disables this floor",
+        "post-limit item interval floor in seconds; 0 disables this floor",
+    ),
+    RetryPolicyField(
+        "interval_jitter",
+        "interval_jitter_seconds",
+        float,
+        "random 0..N seconds added to each item interval; 0 disables",
+        "random 0..N seconds added to fixed item interval; 0 disables",
+    ),
+    RetryPolicyField(
+        "ancillary_rate_limit_mode",
+        "ancillary_rate_limit_mode",
+        str,
+        "global / isolate-known; known GETs only",
+        "global (safe default) or isolate-known: quarantine exact ViewerBadgeCounts/CreatorStudioTabBarItemQuery/account settings/fleetline GETs; "
+        "requires a new service-worker-blocked routed context; otherwise global fallback; CLI overrides TOML",
+        choices=("global", "isolate-known"),
+    ),
+    RetryPolicyField(
+        "traffic_policy",
+        "traffic_policy",
+        str,
+        "off / report / enforce; post-action allowlist",
+        "post-action traffic allowlist: off (default), report (record decisions only) or enforce "
+        "(abort unlisted requests; stops and holds an item on any unsent failure); CLI overrides TOML",
+        choices=("off", "report", "enforce"),
+    ),
 )
-DELETE_KEYS = frozenset({"interval", "confirm", *(item[0] for item in DELETE_ADVANCED_FIELDS)})
+DELETE_ADVANCED_FIELDS = tuple(
+    (spec.key, spec.attribute, spec.kind, spec.recipe_note) for spec in RETRY_POLICY_FIELDS
+)
+DELETE_KEYS = frozenset({"interval", "confirm", *(spec.key for spec in RETRY_POLICY_FIELDS)})
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +324,11 @@ def parse_recipe(data: Mapping[str, object], path: Path) -> Recipe:
     order = _choice(collect_table, "order", ARCHIVE_ORDERS, "oldest" if legacy_oldest_first else "newest")
     if legacy_oldest_first is not None and legacy_oldest_first != (order == "oldest"):
         raise RecipeError("collect.order: conflicts with collect.oldest_first; keep only order")
+    older_than_days = _non_negative(
+        _check(collect_table, "older_than_days", int, "collect."), "collect.older_than_days"
+    )
+    if older_than_days is not None and older_than_days > MAX_OLDER_THAN_DAYS:
+        raise RecipeError(f"collect.older_than_days: must be {MAX_OLDER_THAN_DAYS} or less")
     collect = CollectOptions(
         user=_check(collect_table, "user", str, "collect.") or None,
         kind=_choice(collect_table, "kind", POST_KIND_FILTERS, "posts"),  # type: ignore[arg-type]
@@ -234,9 +339,7 @@ def parse_recipe(data: Mapping[str, object], path: Path) -> Recipe:
         min_replies=_non_negative(_check(collect_table, "min_replies", int, "collect."), "collect.min_replies") or 0,
         since=_date(collect_table, "since"),
         until=_date(collect_table, "until"),
-        older_than_days=_non_negative(
-            _check(collect_table, "older_than_days", int, "collect."), "collect.older_than_days"
-        ),
+        older_than_days=older_than_days,
         include=_keywords(collect_table, "include"),
         exclude=_keywords(collect_table, "exclude"),
         max_posts=max_posts or DEFAULT_MAX_POSTS,

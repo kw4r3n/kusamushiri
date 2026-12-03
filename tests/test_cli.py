@@ -498,10 +498,50 @@ def test_run_from_archive_opens_the_browser_only_to_delete(fake_core, tmp_path, 
     (tmp_path / "tweets.js").write_text(f"window.YTD.tweets.part0 = {json.dumps(entries)}", encoding="utf-8")
     interactive(monkeypatch, ["yes"])
 
-    assert cli.main(["run", str(write_recipe(tmp_path, 'archive = "tweets.js"\n[delete]\ninterval = 0\n'))]) == 0
+    recipe = write_recipe(tmp_path, 'archive = "tweets.js"\n[collect]\nuser = "alice"\n[delete]\ninterval = 0\n')
+    assert cli.main(["run", str(recipe)]) == 0
 
     assert len(fake_core.instances) == 1
-    assert [target.url for target in fake_core.instances[0].actions] == ["https://x.com/i/status/7"]
+    assert [target.url for target in fake_core.instances[0].actions] == ["https://x.com/alice/status/7"]
+
+
+def test_run_from_archive_without_username_fails_before_browser(fake_core, tmp_path, monkeypatch, capsys) -> None:
+    entries = [{"tweet": {"id_str": "7", "created_at": "Wed Oct 10 20:19:24 +0000 2018", "full_text": "old"}}]
+    (tmp_path / "tweets.js").write_text(f"window.YTD.tweets.part0 = {json.dumps(entries)}", encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", Mock(isatty=lambda: False))
+
+    recipe = write_recipe(tmp_path, 'archive = "tweets.js"\n[delete]\ninterval = 0\nconfirm = false\n')
+    assert cli.main(["run", str(recipe)]) == cli.EXIT_USAGE
+    assert fake_core.instances == []
+    err = capsys.readouterr().err
+    assert "collect.user" in err and "--user" in err
+
+
+def test_archive_extract_without_username_keeps_working(fake_core, tmp_path) -> None:
+    entries = [{"tweet": {"id_str": "7", "created_at": "Wed Oct 10 20:19:24 +0000 2018", "full_text": "old"}}]
+    tweets = tmp_path / "tweets.js"
+    tweets.write_text(f"window.YTD.tweets.part0 = {json.dumps(entries)}", encoding="utf-8")
+    output = tmp_path / "out.csv"
+
+    assert cli.main(["archive", str(tweets), "-o", str(output)]) == 0
+    assert fake_core.instances == []
+    assert "https://x.com/i/status/7" in output.read_text(encoding="utf-8-sig")
+
+
+def test_delete_rejects_fallback_i_status_urls_before_browser(fake_core, tmp_path, capsys) -> None:
+    path = tmp_path / "posts.json"
+    path.write_text(json.dumps([{"url": "https://x.com/i/status/7", "kind": "post"}]), encoding="utf-8")
+
+    assert cli.main(["delete", str(path), "--yes"]) == cli.EXIT_USAGE
+    assert fake_core.instances == []
+    assert "--user" in capsys.readouterr().err
+
+
+def test_execute_post_actions_never_uses_i_as_expected_viewer(fake_core, tmp_path) -> None:
+    core = fake_core()
+    with pytest.raises(cli.CliError, match="Single-post"):
+        cli._execute_post_actions(core, [PostActionTarget("https://x.com/i/status/7", "post")], 0, None)
+    assert not hasattr(core, "verified_scope")
 
 
 @pytest.mark.parametrize(
@@ -818,3 +858,173 @@ def test_progress_line_is_clipped_to_terminal_display_width(monkeypatch, capsys)
     cli._progress("[1/2] ポスト削除 https://x.com")
     cli._end_progress()
     assert capsys.readouterr().err == "\r[1/2] ポス\n"  # 11 cells: wide characters count twice
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://evil.com/alice/status/123",
+        "https://x.com.evil.com/alice/status/123",
+        "javascript://x.com/alice/status/123",
+        "file:///alice/status/123",
+        "https://user@x.com/alice/status/123",
+        "https://x.com:8443/alice/status/123",
+        "https://x.com/alice/status/123abc",
+        "https://x.com/alice/status/１２３",
+        "https://x.com/alice/likes",
+    ],
+)
+def test_post_targets_reject_non_x_or_malformed_urls(fake_core, tmp_path, bad_url: str) -> None:
+    with pytest.raises(cli.CliError, match="row 1") as exc_info:
+        cli.post_targets_from_rows([{"url": bad_url}])
+    assert exc_info.value.exit_code == cli.EXIT_USAGE
+
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps([{"url": bad_url, "kind": "post"}]), encoding="utf-8")
+    assert cli.main(["delete", str(path), "--yes"]) == cli.EXIT_USAGE
+    assert fake_core.instances == []
+    assert not (tmp_path / "profile").exists()
+
+
+@pytest.mark.parametrize(
+    "good_url",
+    [
+        "https://x.com/alice/status/123",
+        "http://www.x.com/alice/status/123/photo/1?s=20",
+        "https://x.com/i/status/123",
+    ],
+)
+def test_post_targets_accept_valid_x_post_urls(good_url: str) -> None:
+    assert cli.post_targets_from_rows([{"url": good_url}]) == [PostActionTarget(good_url, "post")]
+
+
+def test_unwritable_output_paths_fail_before_opening_browser(fake_core, tmp_path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    bad_output = blocker / "out.csv"
+
+    follows = tmp_path / "follows.json"
+    write_follow_list(follows, [FollowRecord("bob", "Bob", "https://x.com/bob", False)])
+    posts = tmp_path / "posts.json"
+    write_post_list(posts, [make_post("1")])
+
+    assert cli.main(["collect", "-o", str(bad_output)]) != 0
+    assert cli.main(["following", "-o", str(bad_output)]) != 0
+    assert cli.main(["last-posts", str(follows), "-o", str(bad_output)]) != 0
+    assert cli.main(["delete", str(posts), "--yes", "--failed-output", str(bad_output)]) != 0
+    assert fake_core.instances == []
+
+    # Missing parent directories are created up front and collection succeeds.
+    nested = tmp_path / "nested" / "dir" / "out.json"
+    assert cli.main(["collect", "-o", str(nested)]) == 0
+    assert nested.is_file()
+
+
+def test_older_than_cli_option_is_capped_at_36500(capsys) -> None:
+    assert parse("collect", "-o", "out.json", "--older-than", "36500").older_than == 36500
+    with pytest.raises(SystemExit) as exc_info:
+        parse("collect", "-o", "out.json", "--older-than", "36501")
+    assert exc_info.value.code == cli.EXIT_USAGE
+    assert "36500" in capsys.readouterr().err
+
+
+def test_read_rows_wraps_csv_errors_in_cli_error(tmp_path) -> None:
+    import csv
+
+    path = tmp_path / "broken.csv"
+    path.write_text("url,kind\n" + "x" * (csv.field_size_limit() + 1) + ",post\n", encoding="utf-8")
+    with pytest.raises(cli.CliError, match="broken.csv"):
+        cli.read_rows(path)
+
+
+def test_report_post_actions_collects_all_string_fields_and_ignores_none_keys(tmp_path) -> None:
+    failed_output = tmp_path / "failed.json"
+    rows = [
+        {"url": "https://x.com/alice/status/1", "kind": "post", None: ["extra"]},
+        {"url": "https://x.com/alice/status/2", "kind": "post", "note": "later-key"},
+    ]
+    results = [PostActionResult(PostActionTarget("https://x.com/alice/status/1", "post"), "delete", False, "boom")]
+
+    code = cli._report_post_actions(results, 2, False, rows, failed_output)
+
+    assert code == cli.EXIT_FAILURE
+    written = json.loads(failed_output.read_text(encoding="utf-8"))
+    assert written == [
+        {"url": "https://x.com/alice/status/1", "kind": "post", "note": None},
+        {"url": "https://x.com/alice/status/2", "kind": "post", "note": "later-key"},
+    ]
+
+
+def test_unfollow_requires_confirmation_before_browser_without_tty(fake_core, tmp_path, monkeypatch) -> None:
+    path = tmp_path / "follows.json"
+    write_follow_list(path, [FollowRecord("carol", "", "https://x.com/carol", False)])
+    monkeypatch.setattr("sys.stdin", Mock(isatty=lambda: False))
+
+    assert cli.main(["unfollow", str(path)]) == cli.EXIT_USAGE
+    assert fake_core.instances == []
+
+
+def test_resolve_and_resume_without_journal_fail_without_creating_profile_dir(fake_core, tmp_path, monkeypatch) -> None:
+    profile = tmp_path / "missing-profile"
+    monkeypatch.setattr(cli, "account_profile_path", lambda _name: profile)
+    posts = tmp_path / "posts.json"
+    write_post_list(posts, [make_post("1")])
+
+    assert cli.main(["resolve", "--profile", "ghost", "--post-id", "1", "--verified-applied", "--yes"]) == cli.EXIT_USAGE
+    assert not profile.exists()
+
+    assert cli.main(["resume", str(posts), "--profile", "ghost", "--expected-viewer", "alice", "--yes"]) == cli.EXIT_USAGE
+    assert not profile.exists()
+    assert fake_core.instances == []
+
+
+def test_resolve_and_resume_accept_wal_only_journal(tmp_path, monkeypatch) -> None:
+    profile = tmp_path / "wal-only-profile"
+    profile.mkdir()
+    journal_path = profile / "action-progress.json"
+    (profile / "action-progress.json.wal").write_text("", encoding="utf-8")
+
+    class WalStubJournal:
+        def __init__(self) -> None:
+            self.path = journal_path
+            self.entries: dict[str, str] = {"post:1": "inflight"}
+            self.viewer: str | None = "alice"
+            self.cooldown_until = 0.0
+            self.entered = 0
+
+        def __enter__(self) -> "WalStubJournal":
+            self.entered += 1
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def record(self, _target: PostActionTarget, state: str, *, count_completion: bool = True) -> None:
+            self.entries["post:1"] = state
+
+        def record_stop(self, _reason: str) -> None:
+            pass
+
+        def wait_before_browser(self, _max_wait: float, _wait: object) -> None:
+            pass
+
+    journal = WalStubJournal()
+    monkeypatch.setattr(cli, "_profile_journal", lambda _name: journal)
+
+    resolve_args = Mock(profile="wal", kind="post", post_id="1", verified_applied=True, yes=True)
+    assert cli.cmd_resolve(resolve_args) == 0
+    assert journal.entered == 1
+    assert journal.entries["post:1"] == "success"
+
+    resume_args = Mock(profile="wal", expected_viewer="alice")
+    cli._prepare_resume(resume_args, [PostActionTarget("https://x.com/alice/status/2", "post")], cli.RetryPolicy())
+    assert journal.entered == 2
+
+
+def test_retry_cli_flags_stay_in_sync_with_shared_recipe_field_table() -> None:
+    from kusamushiri.recipe import RETRY_POLICY_FIELDS
+
+    assert [name for name, *_ in cli.RETRY_ARGUMENTS] == [spec.key for spec in RETRY_POLICY_FIELDS]
+    args = parse("delete", "placeholder.json", "--wait-limit-mode", "total", "--traffic-policy", "enforce")
+    policy = cli._retry_policy_from_args(args)
+    assert policy.wait_limit_mode == "total" and policy.traffic_policy == "enforce"

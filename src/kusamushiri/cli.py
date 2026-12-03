@@ -15,6 +15,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -25,12 +26,13 @@ from datetime import date, datetime
 from pathlib import Path
 from types import FrameType
 from typing import TypedDict, TypeVar
+from urllib.parse import urlsplit
 
 from platformdirs import user_log_dir
 
 from kusamushiri.actions import action_label_for
 from kusamushiri.active_target_session import TargetReadStopError
-from kusamushiri.archive import ArchiveError, load_archive_posts, select_archive_posts
+from kusamushiri.archive import FALLBACK_USERNAME, ArchiveError, load_archive_posts, select_archive_posts
 from kusamushiri.core import XDeleterCore, rate_limit_message
 from kusamushiri.deleted_posts import DeletedPostStore
 from kusamushiri.exporting import EXPORT_SUFFIXES, write_post_list, write_records
@@ -68,6 +70,8 @@ from kusamushiri.recipe import (
     ARCHIVE_ORDERS,
     DEFAULT_MAX_POSTS,
     DEFAULT_RECIPE_NAME,
+    MAX_OLDER_THAN_DAYS,
+    RETRY_POLICY_FIELDS,
     CollectOptions,
     DeleteOptions,
     Recipe,
@@ -90,6 +94,8 @@ PREVIEW_ROWS = 5
 PREVIEW_TEXT_LENGTH = 50
 POST_KINDS: frozenset[str] = frozenset({"post", "repost", "like"})
 TRUE_TEXTS = frozenset({"true", "1", "yes"})
+_POST_URL_HOSTS = frozenset({"x.com", "www.x.com"})
+_POST_URL_PATH_PATTERN = re.compile(r"^/[A-Za-z0-9_]+/status/[0-9]+(/[^?#]*)?$")
 
 _Item = TypeVar("_Item")
 _Result = TypeVar("_Result")
@@ -172,11 +178,25 @@ def _unfollow_interval(text: str) -> float:
     return value
 
 
-def _non_negative_int(text: str) -> int:
+def _older_than_days(text: str) -> int:
     value = int(text)
-    if value < 0:
-        raise argparse.ArgumentTypeError("must be 0 or greater")
+    if value < 0 or value > MAX_OLDER_THAN_DAYS:
+        raise argparse.ArgumentTypeError(f"must be between 0 and {MAX_OLDER_THAN_DAYS}")
     return value
+
+
+def _prepare_output_path(path: Path) -> None:
+    """Create parent directories and verify writability before opening the browser."""
+    if path.is_dir():
+        raise CliError(f"{path}: output path is a directory", EXIT_USAGE)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        os.close(fd)
+        with suppress(OSError):
+            os.unlink(temp_name)
+    except OSError as error:
+        raise CliError(f"{path}: {error}") from error
 
 
 def _iso_date(text: str) -> date:
@@ -190,13 +210,14 @@ def read_rows(path: Path) -> Sequence[Mapping[str, object]]:
     """Read a CSV or JSON list written by the GUI or this CLI."""
     try:
         if path.suffix.lower() == ".json":
-            data = json.loads(path.read_text(encoding="utf-8"))
+            with path.open(encoding="utf-8") as file:
+                data = json.load(file)
             if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
                 raise CliError(f"{path}: expected a JSON array of objects")
             return data
         with path.open(encoding="utf-8-sig", newline="") as file:
             return list(csv.DictReader(file))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, csv.Error) as error:
         raise CliError(f"{path}: {error}") from error
 
 
@@ -210,6 +231,31 @@ def _flag(row: Mapping[str, object], field: str) -> bool:
     return value if isinstance(value, bool) else _text(row, field).casefold() in TRUE_TEXTS
 
 
+def _is_valid_post_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and parsed.netloc.lower() in _POST_URL_HOSTS
+        and _POST_URL_PATH_PATTERN.fullmatch(parsed.path) is not None
+    )
+
+
+def _post_author_viewer(url: str) -> str | None:
+    author = extract_post_author_username(url)
+    if not author or author.casefold() == FALLBACK_USERNAME:
+        return None
+    return author
+
+
+def _require_known_post_authors(targets: Sequence[PostActionTarget]) -> None:
+    if any((extract_post_author_username(target.url) or "").casefold() == FALLBACK_USERNAME for target in targets):
+        raise CliError(
+            "Target URLs have no account username (/i/status/...). "
+            "Set collect.user in the recipe or pass --user when reading the archive.",
+            EXIT_USAGE,
+        )
+
+
 def post_targets_from_rows(rows: Sequence[Mapping[str, object]]) -> list[PostActionTarget]:
     targets: list[PostActionTarget] = []
     for number, row in enumerate(rows, start=1):
@@ -219,12 +265,14 @@ def post_targets_from_rows(rows: Sequence[Mapping[str, object]]) -> list[PostAct
             raise CliError(f"row {number}: missing url")
         if kind not in POST_KINDS:
             raise CliError(f"row {number}: kind must be post, repost or like (got {kind!r})")
+        if not _is_valid_post_url(url):
+            raise CliError(f"row {number}: url must be an x.com post URL (got {url!r})", EXIT_USAGE)
         post_kind: PostKind = kind  # type: ignore[assignment]
         target = PostActionTarget(url=url, kind=post_kind)
         try:
             ActionJournal.key(target)  # Reject here, not mid-batch as a misleading storage error.
         except ValueError:
-            raise CliError(f"row {number}: url must be a post URL with a numeric ID (got {url!r})") from None
+            raise CliError(f"row {number}: url must be an x.com post URL (got {url!r})", EXIT_USAGE) from None
         targets.append(target)
     return targets
 
@@ -475,8 +523,8 @@ def _execute_post_actions(
         policy = retry_policy or RetryPolicy()
         identity_scope = nullcontext()
         if len(targets) == 1 and targets[0].kind == "post" and getattr(core, "resume_viewer", None) is None:
-            viewer = expected_viewer or extract_post_author_username(targets[0].url)
-            if not viewer:
+            viewer = expected_viewer or _post_author_viewer(targets[0].url)
+            if not viewer or viewer.casefold() == FALLBACK_USERNAME:
                 raise TargetReadStopError("account_unmatched")
             policy = replace(policy, max_retries=0, max_cooldowns=0)
             identity_scope = core.verified_single_post_scope(targets[0], viewer, current_view_only=False)
@@ -517,7 +565,7 @@ def _report_post_actions(
     _info(_summary(len(results) - len(failed_indexes), total, cancelled or len(results) < total))
     failed_rows = [rows[index] for index in failed_indexes] + list(rows[len(results):])
     if failed_output is not None and failed_rows:
-        fields = list(failed_rows[0].keys())
+        fields = list(dict.fromkeys(key for row in failed_rows for key in row if isinstance(key, str)))
         write_records(failed_output, fields, [{field: row.get(field) for field in fields} for row in failed_rows])
         _info(tr("失敗・未処理の {count} 件を {path} に保存しました。記録済みの結果不明・恒久エラーは再実行しません。", count=len(failed_rows), path=failed_output))
     if execution_error or any(results[index].failure_kind in {"auth", "permanent", "ambiguous", "blocked"} for index in failed_indexes):
@@ -556,6 +604,7 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 def cmd_collect(args: argparse.Namespace) -> int:
     _validate_without_username(build_collect_request(args, args.user or ""))
+    _prepare_output_path(args.output)
     with browser_session(args.profile, headless=args.headless) as core:
         request = build_collect_request(args, args.user or core.get_logged_in_username() or "")
         _validate(request)
@@ -575,17 +624,8 @@ def cmd_archive(args: argparse.Namespace) -> int:
     return 0
 
 
-RETRY_ARGUMENTS = (
-    ("max_retries", "max_retries", int, "additional safe action retries per item (0..20); unsent rate-limit deferrals do not count"),
-    ("retry_delay", "initial_delay_seconds", float, "local safe-retry backoff start in seconds; 0 disables; server deadlines remain"),
-    ("retry_max_delay", "max_delay_seconds", float, "local backoff/cooldown cap in seconds; 0 disables local delays, never server deadlines"),
-    ("retry_max_wait", "max_wait_seconds", float, "maximum seconds for ONE required wait; 0 stops with deadline retained; total mode restores cumulative budget"),
-    ("batch_size", "batch_size", int, "confirmed new successes between proactive pauses (0 disables)"),
-    ("batch_pause", "batch_pause_seconds", float, "proactive pause in seconds; 0 disables, independent of server deadlines"),
-    ("max_cooldowns", "max_cooldowns", int, "fallback cooldown limit (0..20); per-wait mode exempts server-directed waits; 0 disables all automatic cooldowns"),
-    ("cooldown_delay", "cooldown_delay_seconds", float, "fallback cooldown in seconds when server supplies no future deadline; 0 stops instead of retrying"),
-    ("rate_limit_interval", "rate_limit_interval_seconds", float, "post-limit item interval floor in seconds; 0 disables this floor"),
-    ("interval_jitter", "interval_jitter_seconds", float, "random 0..N seconds added to fixed item interval; 0 disables"),
+RETRY_ARGUMENTS = tuple(
+    (spec.key, spec.attribute, spec.kind, spec.cli_help) for spec in RETRY_POLICY_FIELDS
 )
 
 
@@ -595,42 +635,24 @@ def _needs_action_context(policy: RetryPolicy) -> bool:
 
 def _retry_policy_from_args(args: argparse.Namespace, defaults: RetryPolicy | None = None) -> RetryPolicy:
     overrides = {
-        attribute: getattr(args, name)
-        for name, attribute, _kind, _help in RETRY_ARGUMENTS
-        if getattr(args, name, None) is not None
+        spec.attribute: getattr(args, spec.key)
+        for spec in RETRY_POLICY_FIELDS
+        if getattr(args, spec.key, None) is not None
     }
-    wait_mode = getattr(args, "wait_limit_mode", None)
-    if wait_mode is not None:
-        overrides["wait_limit_mode"] = wait_mode
-    mode = getattr(args, "ancillary_rate_limit_mode", None)
-    if mode is not None:
-        overrides["ancillary_rate_limit_mode"] = mode
-    traffic = getattr(args, "traffic_policy", None)
-    if traffic is not None:
-        overrides["traffic_policy"] = traffic
     return replace(defaults or RetryPolicy(), **overrides)
 
 
-def _add_retry_args(parser: argparse.ArgumentParser, *, recipe_overrides: bool = False) -> None:
+def _add_retry_args(parser: argparse.ArgumentParser) -> None:
     parser.epilog = (parser.epilog or "") + " Advanced compatibility flags remain accepted; see the README's advanced settings table."
     defaults = RetryPolicy()
-    for name, attribute, kind, description in RETRY_ARGUMENTS:
-        value = getattr(defaults, attribute)
-        note = f"override recipe; omitted keeps recipe value (fallback {value:g})" if recipe_overrides else f"default {value:g}"
-        parser.add_argument("--" + name.replace("_", "-"), type=kind,
-                            default=None if recipe_overrides else value,
-                            help=f"{description} ({note})")
-    parser.add_argument("--wait-limit-mode", choices=("per-wait", "total"),
-                        default=None if recipe_overrides else "per-wait",
-                        help="per-wait: compare each required wait with --retry-max-wait; total: legacy cumulative budget")
-    parser.add_argument("--ancillary-rate-limit-mode", choices=("global", "isolate-known"),
-                        default=None if recipe_overrides else "global",
-                        help="global (safe default) or isolate-known: quarantine exact ViewerBadgeCounts/CreatorStudioTabBarItemQuery/account settings/fleetline GETs; "
-                             "requires a new service-worker-blocked routed context; otherwise global fallback; CLI overrides TOML")
-    parser.add_argument("--traffic-policy", choices=("off", "report", "enforce"),
-                        default=None if recipe_overrides else "off",
-                        help="post-action traffic allowlist: off (default), report (record decisions only) or enforce "
-                             "(abort unlisted requests; stops and holds an item on any unsent failure); CLI overrides TOML")
+    for spec in RETRY_POLICY_FIELDS:
+        flag = "--" + spec.key.replace("_", "-")
+        if spec.choices is not None:
+            parser.add_argument(flag, choices=spec.choices, default=None, help=spec.cli_help)
+        else:
+            value = getattr(defaults, spec.attribute)
+            note = f"override recipe; omitted keeps recipe value (fallback {value:g})"
+            parser.add_argument(flag, type=spec.kind, default=None, help=f"{spec.cli_help} ({note})")
 
 
 def _delete_tuning_from_args(args: argparse.Namespace) -> DeleteOptions:
@@ -662,6 +684,10 @@ def _profile_journal(profile: str | None) -> ActionJournal:
     return ActionJournal(account_profile_path(profile) / "action-progress.json", normalize_account_name(profile))
 
 
+def _journal_exists(journal: ActionJournal) -> bool:
+    return journal.path.is_file() or journal.path.with_name(journal.path.name + ".wal").is_file()
+
+
 def cmd_progress(args: argparse.Namespace) -> int:
     print(json.dumps(_profile_journal(args.profile).status(), ensure_ascii=False, indent=2))
     return 0
@@ -679,6 +705,8 @@ def cmd_recover(args: argparse.Namespace) -> int:
 
 def cmd_resolve(args: argparse.Namespace) -> int:
     journal = _profile_journal(args.profile)
+    if not _journal_exists(journal):
+        raise CliError(tr("記録できるのは保留中の結果だけです。確定済みの記録は変更できません。"), EXIT_USAGE)
     key = f"{args.kind}:{args.post_id}"
     _confirm(tr("X で確認した操作結果を記録しますか？このコマンドは削除を実行しません。"), args.yes)
     with journal:
@@ -693,6 +721,8 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 
 def _prepare_resume(args: argparse.Namespace, targets: Sequence[PostActionTarget], policy: RetryPolicy) -> None:
     journal = _profile_journal(args.profile)
+    if not _journal_exists(journal):
+        raise CliError(tr("記録できるのは保留中の結果だけです。確定済みの記録は変更できません。"), EXIT_USAGE)
     cancelled = threading.Event()
 
     def stop(_signum: int, _frame: FrameType | None) -> None:
@@ -737,12 +767,17 @@ def cmd_delete(args: argparse.Namespace) -> int:
         journal = _profile_journal(args.profile)
         journal._load()
         expected_viewer = expected_viewer or journal.viewer
-        if not isinstance(expected_viewer, str) or re.fullmatch(r"[A-Za-z0-9_]{1,15}", expected_viewer) is None:
+        if (
+            not isinstance(expected_viewer, str)
+            or re.fullmatch(r"[A-Za-z0-9_]{1,15}", expected_viewer) is None
+            or expected_viewer.casefold() == FALLBACK_USERNAME
+        ):
             raise CliError("resume requires --expected-viewer ACCOUNT (or a journal with a saved viewer).", EXIT_USAGE)
         args.expected_viewer = expected_viewer
     if args.command != "resume" and expected_viewer is not None and (
         len(targets) != 1 or targets[0].kind != "post"
         or re.fullmatch(r"[A-Za-z0-9_]{1,15}", expected_viewer) is None
+        or expected_viewer.casefold() == FALLBACK_USERNAME
         or (extract_post_author_username(targets[0].url) or "").casefold() != expected_viewer.casefold()
     ):
         raise CliError("--expected-viewer requires one own post with the matching URL author.", EXIT_USAGE)
@@ -751,9 +786,12 @@ def cmd_delete(args: argparse.Namespace) -> int:
             print(f"{action_label_for(target.kind)}\t{target.url}")
         _info(tr("{count} 件（確認のみ、何も変更していません）。", count=len(targets)))
         return 0
+    _require_known_post_authors(targets)
     _confirm(
         tr("{path} の {count} 件を削除/解除しますか？元に戻せません。", path=args.file, count=len(targets)), args.yes
     )
+    if args.failed_output is not None:
+        _prepare_output_path(args.failed_output)
     if args.command == "resume":
         _prepare_resume(args, targets, options.retry_policy)
     extra: _SessionOptions = {"retry_policy": options.retry_policy} if _needs_action_context(options.retry_policy) else {}
@@ -767,6 +805,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
 
 def cmd_following(args: argparse.Namespace) -> int:
+    _prepare_output_path(args.output)
     with browser_session(args.profile, headless=args.headless) as core:
         username = (args.user or core.get_logged_in_username() or "").strip().removeprefix("@")
         if not username:
@@ -805,6 +844,8 @@ def cmd_unfollow(args: argparse.Namespace) -> int:
             print(f"@{record.username}")
         _info(tr("{count} 件（確認のみ、何も変更していません）。", count=len(records)))
         return 0
+    if not args.yes and not sys.stdin.isatty():
+        raise CliError(tr("確認なしでは実行しません。--yes を付けてください。"), EXIT_USAGE)
     with browser_session(args.profile, headless=args.headless) as core:
         username = core.get_logged_in_username()
         if not username:
@@ -835,6 +876,8 @@ def cmd_unfollow(args: argparse.Namespace) -> int:
 
 def cmd_last_posts(args: argparse.Namespace) -> int:
     records = _read_follow_targets(args)
+    if args.output is not None:
+        _prepare_output_path(args.output)
     with browser_session(args.profile, headless=args.headless) as core:
         results: list[LastPostResult] = _run_batch(
             core,
@@ -901,6 +944,7 @@ def run_recipe(recipe: Recipe, *, interactive: bool) -> int:
             return EXIT_INTERRUPTED
         if not posts or recipe.delete is None:
             return 0
+        _require_known_post_authors([PostActionTarget(url=post.url, kind=post.kind) for post in posts])
 
         if recipe.delete.confirm:
             _preview([asdict(post) for post in posts])
@@ -917,6 +961,7 @@ def run_recipe(recipe: Recipe, *, interactive: bool) -> int:
             _info(tr("一覧が空になったため、何もしませんでした。"))
             return 0
         targets = _post_action_request(post_targets_from_rows(rows), recipe.delete.interval).targets
+        _require_known_post_authors(targets)
         if core is None:
             core = _signed_in_core(stack, recipe.profile, headless=recipe.headless, interactive=interactive, **extra)
         results = _execute_post_actions(core, targets, recipe.delete.interval, recipe.profile, recipe.delete.retry_policy)
@@ -934,7 +979,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         recipe = load_recipe(args.recipe)
     except RecipeError as error:
         raise CliError(str(error), EXIT_USAGE) from error
-    override_names = ("wait_limit_mode", "ancillary_rate_limit_mode", "traffic_policy", "interval", *(name for name, *_rest in RETRY_ARGUMENTS))
+    override_names = ("interval", *(spec.key for spec in RETRY_POLICY_FIELDS))
     has_overrides = any(getattr(args, name, None) is not None for name in override_names)
     if has_overrides:
         if recipe.delete is None:
@@ -1002,7 +1047,7 @@ def _add_filter_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--min-replies", type=int, default=0)
     group.add_argument("--since", type=_iso_date, help="YYYY-MM-DD, inclusive")
     group.add_argument("--until", type=_iso_date, help="YYYY-MM-DD, inclusive")
-    group.add_argument("--older-than", type=_non_negative_int, metavar="DAYS", help="only posts older than DAYS days")
+    group.add_argument("--older-than", type=_older_than_days, metavar="DAYS", help="only posts older than DAYS days")
     group.add_argument("--include", default="", help="comma-separated keywords; a post must contain one")
     group.add_argument("--exclude", default="", help="comma-separated keywords; posts containing one are skipped")
 
@@ -1160,7 +1205,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("recipe", type=Path, nargs="?", default=Path(DEFAULT_RECIPE_NAME), help="default: %(default)s")
     run.add_argument("--interval", type=_non_negative_float, default=None,
                      help="override [delete].interval in seconds for this invocation; otherwise keep the recipe value")
-    _add_retry_args(run, recipe_overrides=True)
+    _add_retry_args(run)
     run.set_defaults(handler=cmd_run)
 
     login = commands.add_parser("login", help="open a browser window and wait for you to sign in")
@@ -1205,7 +1250,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"fixed seconds between items; 0 disables fixed spacing; optional jitter is added (fallback: {DEFAULT_ACTION_INTERVAL_SECONDS:g})",
     )
     delete.add_argument("--failed-output", type=_output_path, help="write failed and unprocessed rows; recorded unsafe outcomes remain held")
-    _add_retry_args(delete, recipe_overrides=True)
+    _add_retry_args(delete)
     delete.set_defaults(handler=cmd_delete)
 
     progress = commands.add_parser("progress", help="inspect receipt counts, held outcomes and not-before deadline offline")

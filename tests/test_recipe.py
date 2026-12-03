@@ -261,3 +261,14 @@ def test_keyword_list_items_are_not_split_again_and_datetimes_become_dates(tmp_p
     recipe = recipe_module.parse_recipe(data, tmp_path / "recipe.toml")
     assert recipe.collect.include == ("New York, NY", "NY")
     assert recipe.collect.until == date(2020, 12, 31)
+
+
+def test_older_than_days_is_capped_and_effective_until_never_overflows(tmp_path: Path) -> None:
+    loaded = load_recipe(write(tmp_path / "ok.toml", f"[collect]\nolder_than_days = {recipe_module.MAX_OLDER_THAN_DAYS}\n"))
+    assert loaded.collect.older_than_days == recipe_module.MAX_OLDER_THAN_DAYS
+
+    with pytest.raises(RecipeError, match="collect.older_than_days"):
+        load_recipe(write(tmp_path / "too-big.toml", f"[collect]\nolder_than_days = {recipe_module.MAX_OLDER_THAN_DAYS + 1}\n"))
+
+    assert CollectOptions(older_than_days=10**12).effective_until(date(2026, 1, 1)) == date.min
+    assert CollectOptions(older_than_days=36500).effective_until(date(10, 1, 1)) == date.min
