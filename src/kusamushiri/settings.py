@@ -3,7 +3,7 @@ import math
 import shutil
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TypeVar, cast, overload
+from typing import Any, TypeVar, cast, overload
 
 from PySide6.QtCore import QSettings
 
@@ -18,6 +18,7 @@ from kusamushiri.paths import (
 )
 
 SettingValue = TypeVar("SettingValue", str, int, float, bool)
+_DEFAULT_RETRY_POLICY = RetryPolicy()
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +36,11 @@ class AccountSettings:
     action_retry_delay_seconds: float = 60.0
     action_retry_max_delay_seconds: float = 900.0
     action_retry_max_wait_seconds: float = 1800.0
-    action_batch_size: int = RetryPolicy().batch_size
-    action_batch_pause_seconds: float = RetryPolicy().batch_pause_seconds
-    action_max_cooldowns: int = RetryPolicy().max_cooldowns
-    action_cooldown_delay_seconds: float = RetryPolicy().cooldown_delay_seconds
-    action_rate_limit_interval_seconds: float = RetryPolicy().rate_limit_interval_seconds
+    action_batch_size: int = _DEFAULT_RETRY_POLICY.batch_size
+    action_batch_pause_seconds: float = _DEFAULT_RETRY_POLICY.batch_pause_seconds
+    action_max_cooldowns: int = _DEFAULT_RETRY_POLICY.max_cooldowns
+    action_cooldown_delay_seconds: float = _DEFAULT_RETRY_POLICY.cooldown_delay_seconds
+    action_rate_limit_interval_seconds: float = _DEFAULT_RETRY_POLICY.rate_limit_interval_seconds
     action_wait_limit_mode: str = "per-wait"
     action_ancillary_rate_limit_mode: str = "global"
     action_traffic_policy: str = "off"
@@ -57,6 +58,18 @@ class AccountSettings:
     include_keywords: str = ""
     exclude_keywords: str = ""
     archive_oldest_first: bool = False
+
+
+_DEFAULT_ACCOUNT_SETTINGS = AccountSettings()
+_OPTIONAL_STRING_FIELDS = frozenset({"since_date", "until_date"})
+_ACCOUNT_SETTING_FIELDS: tuple[tuple[str, type[str] | type[int] | type[float] | type[bool], object], ...] = tuple(
+    (
+        field.name,
+        str if field.name in _OPTIONAL_STRING_FIELDS else type(getattr(_DEFAULT_ACCOUNT_SETTINGS, field.name)),
+        getattr(_DEFAULT_ACCOUNT_SETTINGS, field.name),
+    )
+    for field in fields(AccountSettings)
+)
 
 
 LEGACY_SETTINGS_SCOPE = ("Unknown Organization", "xposdeleter")
@@ -83,40 +96,8 @@ class AccountSettingsManager:
         prefix = self._account_prefix(normalized_account_name)
 
         self._settings.setValue("current_account", normalized_account_name)
-        self._settings.setValue(f"{prefix}username", settings.username)
-        self._settings.setValue(f"{prefix}search_mode", settings.search_mode)
-        self._settings.setValue(f"{prefix}max_posts", settings.max_posts)
-        self._settings.setValue(f"{prefix}media_filter", settings.media_filter)
-        self._settings.setValue(f"{prefix}post_kind_filter", settings.post_kind_filter)
-        self._settings.setValue(f"{prefix}reply_only", settings.reply_only)
-        self._settings.setValue(f"{prefix}min_likes", settings.min_likes)
-        self._settings.setValue(f"{prefix}min_replies", settings.min_replies)
-        self._settings.setValue(f"{prefix}action_interval_seconds", settings.action_interval_seconds)
-        self._settings.setValue(f"{prefix}action_max_retries", settings.action_max_retries)
-        self._settings.setValue(f"{prefix}action_retry_delay_seconds", settings.action_retry_delay_seconds)
-        self._settings.setValue(f"{prefix}action_retry_max_delay_seconds", settings.action_retry_max_delay_seconds)
-        self._settings.setValue(f"{prefix}action_retry_max_wait_seconds", settings.action_retry_max_wait_seconds)
-        self._settings.setValue(f"{prefix}action_batch_size", settings.action_batch_size)
-        self._settings.setValue(f"{prefix}action_batch_pause_seconds", settings.action_batch_pause_seconds)
-        self._settings.setValue(f"{prefix}action_max_cooldowns", settings.action_max_cooldowns)
-        self._settings.setValue(f"{prefix}action_cooldown_delay_seconds", settings.action_cooldown_delay_seconds)
-        self._settings.setValue(f"{prefix}action_rate_limit_interval_seconds", settings.action_rate_limit_interval_seconds)
-        self._settings.setValue(f"{prefix}action_wait_limit_mode", settings.action_wait_limit_mode)
-        self._settings.setValue(f"{prefix}action_ancillary_rate_limit_mode", settings.action_ancillary_rate_limit_mode)
-        self._settings.setValue(f"{prefix}action_traffic_policy", settings.action_traffic_policy)
-        self._settings.setValue(f"{prefix}action_interval_jitter_seconds", settings.action_interval_jitter_seconds)
-        self._settings.setValue(f"{prefix}action_enabled", settings.action_enabled)
-        self._settings.setValue(f"{prefix}archive_path", settings.archive_path)
-        self._settings.setValue(f"{prefix}output_dir", settings.output_dir)
-        self._settings.setValue(f"{prefix}since_date_enabled", settings.since_date_enabled)
-        self._settings.setValue(f"{prefix}until_date_enabled", settings.until_date_enabled)
-        self._settings.setValue(f"{prefix}older_than_days", settings.older_than_days)
-        self._settings.setValue(f"{prefix}older_than_enabled", settings.older_than_enabled)
-        self._settings.setValue(f"{prefix}auto_save_interval_seconds", settings.auto_save_interval_seconds)
-        self._settings.setValue(f"{prefix}include_keywords", settings.include_keywords)
-        self._settings.setValue(f"{prefix}exclude_keywords", settings.exclude_keywords)
-        self._settings.setValue(f"{prefix}archive_oldest_first", settings.archive_oldest_first)
-        for key, value in (("since_date", settings.since_date), ("until_date", settings.until_date)):
+        for key, _value_type, _default in _ACCOUNT_SETTING_FIELDS:
+            value = getattr(settings, key)
             if value is None:
                 self._settings.remove(f"{prefix}{key}")
             else:
@@ -125,48 +106,19 @@ class AccountSettingsManager:
 
     def load_account_settings(self, account_name: str) -> AccountSettings:
         prefix = self._account_prefix(normalize_account_name(account_name))
-        return AccountSettings(
-            username=self._account_setting_value(prefix, "username", "", str),
-            search_mode=self._account_setting_value(prefix, "search_mode", "profile", str),
-            max_posts=self._account_setting_value(prefix, "max_posts", 50, int),
-            media_filter=self._account_setting_value(prefix, "media_filter", "all", str),
-            post_kind_filter=self._account_setting_value(prefix, "post_kind_filter", "posts", str),
-            reply_only=self._account_setting_value(prefix, "reply_only", False, bool),
-            min_likes=self._account_setting_value(prefix, "min_likes", 0, int),
-            min_replies=self._account_setting_value(prefix, "min_replies", 0, int),
-            action_interval_seconds=self._account_setting_value(
-                prefix,
-                "action_interval_seconds",
-                DEFAULT_ACTION_INTERVAL_SECONDS,
-                float,
-            ),
-            action_max_retries=self._account_setting_value(prefix, "action_max_retries", 3, int),
-            action_retry_delay_seconds=self._account_setting_value(prefix, "action_retry_delay_seconds", 60.0, float),
-            action_retry_max_delay_seconds=self._account_setting_value(prefix, "action_retry_max_delay_seconds", 900.0, float),
-            action_retry_max_wait_seconds=self._account_setting_value(prefix, "action_retry_max_wait_seconds", 1800.0, float),
-            action_batch_size=self._account_setting_value(prefix, "action_batch_size", RetryPolicy().batch_size, int),
-            action_batch_pause_seconds=self._account_setting_value(prefix, "action_batch_pause_seconds", RetryPolicy().batch_pause_seconds, float),
-            action_max_cooldowns=self._account_setting_value(prefix, "action_max_cooldowns", RetryPolicy().max_cooldowns, int),
-            action_cooldown_delay_seconds=self._account_setting_value(prefix, "action_cooldown_delay_seconds", RetryPolicy().cooldown_delay_seconds, float),
-            action_rate_limit_interval_seconds=self._account_setting_value(prefix, "action_rate_limit_interval_seconds", RetryPolicy().rate_limit_interval_seconds, float),
-            action_wait_limit_mode=self._account_setting_value(prefix, "action_wait_limit_mode", "per-wait", str),
-            action_ancillary_rate_limit_mode=self._account_setting_value(prefix, "action_ancillary_rate_limit_mode", "global", str),
-            action_traffic_policy=self._account_setting_value(prefix, "action_traffic_policy", "off", str),
-            action_interval_jitter_seconds=self._account_setting_value(prefix, "action_interval_jitter_seconds", 0.0, float),
-            action_enabled=self._account_setting_value(prefix, "action_enabled", True, bool),
-            archive_path=self._account_setting_value(prefix, "archive_path", "", str),
-            output_dir=self._account_setting_value(prefix, "output_dir", "", str),
-            since_date=self._account_setting_value(prefix, "since_date", None, str),
-            until_date=self._account_setting_value(prefix, "until_date", None, str),
-            since_date_enabled=self._account_setting_value(prefix, "since_date_enabled", False, bool),
-            until_date_enabled=self._account_setting_value(prefix, "until_date_enabled", False, bool),
-            older_than_days=self._account_setting_value(prefix, "older_than_days", 0, int),
-            older_than_enabled=self._account_setting_value(prefix, "older_than_enabled", False, bool),
-            auto_save_interval_seconds=self._account_setting_value(prefix, "auto_save_interval_seconds", 60, int),
-            include_keywords=self._account_setting_value(prefix, "include_keywords", "", str),
-            exclude_keywords=self._account_setting_value(prefix, "exclude_keywords", "", str),
-            archive_oldest_first=self._account_setting_value(prefix, "archive_oldest_first", False, bool),
-        )
+        values: dict[str, Any] = {}
+        for key, value_type, default in _ACCOUNT_SETTING_FIELDS:
+            if default is None:
+                values[key] = self._account_setting_value(prefix, key, None, str)
+            elif value_type is bool:
+                values[key] = self._account_setting_value(prefix, key, cast(bool, default), bool)
+            elif value_type is int:
+                values[key] = self._account_setting_value(prefix, key, cast(int, default), int)
+            elif value_type is float:
+                values[key] = self._account_setting_value(prefix, key, cast(float, default), float)
+            else:
+                values[key] = self._account_setting_value(prefix, key, cast(str, default), str)
+        return AccountSettings(**values)
 
     def list_accounts(self) -> list[str]:
         return list_saved_accounts()
