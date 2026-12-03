@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse
 
+from kusamushiri.rate_limits import WEB_HOSTS
+
 RESOURCE_TYPES = frozenset({"document", "stylesheet", "image", "media", "font", "script", "texttrack",
                             "xhr", "fetch", "eventsource", "websocket", "manifest", "other"})
 REQUEST_FAMILIES = frozenset({"graphql", "rest", "document", "asset", "other"})
@@ -70,7 +72,7 @@ def operation_digest(url: object) -> str | None:
         return None
     try:
         parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.hostname not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} or parsed.username is not None:
+        if parsed.scheme != "https" or parsed.hostname not in WEB_HOSTS or parsed.username is not None:
             return None
         graph = re.fullmatch(r"/i/api/graphql/[A-Za-z0-9_-]+/([A-Za-z][A-Za-z_]{0,79})", parsed.path.rstrip("/"))
         if graph:

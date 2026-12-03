@@ -18,7 +18,6 @@ from kusamushiri.logger import logger
 from kusamushiri.rate_limits import API_HOSTS, POST_MUTATIONS, TARGET_READS, WEB_HOSTS
 
 TrafficMode = Literal["off", "report", "enforce"]
-TRAFFIC_MODES = ("off", "report", "enforce")
 HostClass = Literal["x_web", "x_api", "x_subdomain", "twimg", "other"]
 HOST_CLASSES = frozenset({"x_web", "x_api", "x_subdomain", "twimg", "other"})
 TrafficRule = Literal["local", "target_document", "static_asset", "target_read", "armed_mutation",
@@ -128,10 +127,9 @@ class TrafficPolicy:
         self.on_failure()
 
     def begin_operation(self, item: object) -> None:
-        if item != self._operation:
-            self._operation = item
-            self.blocked = 0
-            self.mutations = 0
+        self._operation = item
+        self.blocked = 0
+        self.mutations = 0
 
     def _decision(self, request: object) -> TrafficDecision | None:
         identity = getattr(request, "_impl_obj", request)

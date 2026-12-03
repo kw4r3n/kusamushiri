@@ -1065,3 +1065,66 @@ def test_finished_batch_forgets_like_successes_but_resume_skips_them(monkeypatch
     assert journal.previous_result(deleted).success
     run_post_actions(core, [liked], 0, RetryPolicy(), journal=journal)
     assert core.calls == [deleted, liked]
+
+
+def test_not_sent_error_records_pending_while_journal_lock_is_held(monkeypatch, tmp_path) -> None:
+    from kusamushiri.active_target_session import ActionNotSentError, TargetNotSentError
+
+    for exc_type in (ActionNotSentError, TargetNotSentError):
+        core = FakeCore(monkeypatch)
+        core.execute_post_action = lambda item, exc=exc_type: (_ for _ in ()).throw(exc("not sent"))
+        journal = ActionJournal(tmp_path / f"{exc_type.__name__}.json", "fixture")
+        observed: list[tuple[str, bool]] = []
+        original_record = journal.record
+
+        def spy_record(item, state, *, count_completion=True, orig=original_record, j=journal, obs=observed):
+            obs.append((state, j._lock_owned))
+            return orig(item, state, count_completion=count_completion)
+
+        monkeypatch.setattr(journal, "record", spy_record)
+        with pytest.raises(ActionBatchError) as error:
+            run_post_actions(core, [target()], 0, RetryPolicy(), journal=journal)
+        assert ("pending", True) in observed
+        assert journal.entries[journal.key(target())] == "pending"
+        assert not journal._lock_owned and not journal._lock_path.exists()
+        assert error.value.results == []
+
+
+def test_cancel_on_last_target_keeps_like_receipt_and_records_cancelled(monkeypatch, tmp_path) -> None:
+    core = FakeCore(monkeypatch)
+    summaries: list[dict[str, object]] = []
+    core.record_action_batch_summary = summaries.append
+    liked1, liked2 = target(1, "like"), target(2, "like")
+
+    def behavior(item):
+        if item == liked1:
+            return PostActionResult(item, "unlike", True, None)
+        return PostActionResult(item, "unlike", False, "temporary", "retryable")
+
+    core.behavior = behavior
+    # Cancellation arrives just as networking resumes after the retry delay, before the retry executes.
+    core.resume_action_network = core.request_cancel
+    journal = ActionJournal(tmp_path / "progress.json", "fixture")
+    results = run_post_actions(core, [liked1, liked2], 0, RetryPolicy(initial_delay_seconds=5), journal=journal)
+    assert len(results) == 2 and results[0].success and not results[1].success
+    assert journal.stop_reason == "cancelled"
+    assert summaries[-1]["stop_reason"] == "cancelled"
+    # Receipt for liked1 must NOT be forgotten because the batch did not complete.
+    assert journal.previous_result(liked1) is not None and journal.previous_result(liked1).success
+
+
+def test_cancel_during_execution_before_submission_records_cancelled_not_retry_limit(monkeypatch, tmp_path) -> None:
+    core = FakeCore(monkeypatch)
+    summaries: list[dict[str, object]] = []
+    core.record_action_batch_summary = summaries.append
+
+    def cancelled_unsent(item):
+        core.request_cancel()
+        return PostActionResult(item, "delete", False, "cancelled", "retryable", submitted=False)
+
+    core.behavior = cancelled_unsent
+    journal = ActionJournal(tmp_path / "progress.json", "fixture")
+    results = run_post_actions(core, [target(1)], 0, RetryPolicy(), journal=journal)
+    assert len(results) == 1 and not results[0].success
+    assert journal.stop_reason == "cancelled"
+    assert summaries[-1]["stop_reason"] == "cancelled"

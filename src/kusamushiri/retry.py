@@ -272,12 +272,21 @@ def _run_post_actions(
                     deadline = max(deadline, latest)
                     continue
                 journal.defer_until(0.0)
-            if core.rate_limit_status is None:
-                resume_network()
-                latest = protected_until()
-                if latest > time.time() or core.rate_limit_status is not None:
-                    deadline = max(deadline, latest)
-                    continue
+            if core.rate_limit_status is not None:
+                # A refusal observed during any wait is served by that wait; leaving it set
+                # would force a second fallback cooldown (or a spurious cooldown_limit stop).
+                clear = getattr(core, "clear_rate_limit", None)
+                if clear is None:
+                    if _state.reason == "completed":
+                        _state.reason = "cancelled"
+                    core.request_cancel()
+                    return False
+                clear()
+            resume_network()
+            latest = protected_until()
+            if latest > time.time() or core.rate_limit_status is not None:
+                deadline = max(deadline, latest)
+                continue
             if charge:
                 waited += max(0.0, time.time() - started)
                 _state.waited = waited
@@ -315,13 +324,19 @@ def _run_post_actions(
         if core.rate_limit_status is not None:
             clear = getattr(core, "clear_rate_limit", None)
             if clear is None:
+                if _state.reason == "completed":
+                    _state.reason = "cancelled"
                 core.request_cancel()
                 return False
             clear()
         pending = None
         pending_after_deadline = 0.0
         resume_network()
-        return not core.is_cancel_requested()
+        if core.is_cancel_requested():
+            if _state.reason == "completed":
+                _state.reason = "cancelled"
+            return False
+        return True
 
     @contextmanager
     def preserve_action_deadline():
@@ -353,7 +368,8 @@ def _run_post_actions(
         else:
             if journal is not None and not journal._retain_lock:
                 reason = _state.reason
-                if reason == "completed" and len(results) < len(targets):
+                completed = len(results) == len(targets) and all(result.success for result in results)
+                if reason == "completed" and not completed:
                     reason = "cancelled"
                 if reason == "completed":
                     journal.forget_successes(ActionJournal.key(target) for target in targets if target.kind != "post")
@@ -380,7 +396,8 @@ def _run_post_actions(
                     journal.reset_batch_count()
         for index, target in enumerate(targets, 1):
             if core.is_cancel_requested():
-                _state.reason = "cancelled"
+                if _state.reason == "completed":
+                    _state.reason = "cancelled"
                 break
             _state.current, _state.index, _state.current_result = target, index, None
             key = ActionJournal.key(target)
@@ -414,6 +431,8 @@ def _run_post_actions(
                 last_failure: PostActionResult | None = None
                 while True:
                     if core.is_cancel_requested():
+                        if _state.reason == "completed":
+                            _state.reason = "cancelled"
                         if last_failure is not None:
                             results.append(last_failure)
                             on_result(last_failure)
@@ -433,7 +452,15 @@ def _run_post_actions(
                     _state.current_result = None
                     _state.current_attempt = retries + 1
                     _state.executing = True
-                    result = replace(core.execute_post_action(target), attempts=retries + 1)
+                    try:
+                        result = replace(core.execute_post_action(target), attempts=retries + 1)
+                    except ActionNotSentError:
+                        # Nothing was sent: record the item resumable while the journal lock is still held.
+                        _state.executing = False
+                        if journal is not None:
+                            with suppress(Exception):
+                                journal.record(target, "pending")
+                        raise
                     _state.executing = False
                     _state.current_result = result
                     paced = paced or bool(getattr(core, "isolated_rate_limit_seen", False))
@@ -502,7 +529,12 @@ def _run_post_actions(
             on_result(result)
             if not result.success:
                 if _state.reason == "completed":
-                    _state.reason = "held_receipt" if result.attempts == 0 else result.failure_kind if result.failure_kind in {"auth", "ambiguous", "permanent", "blocked"} else "retry_limit"
+                    _state.reason = (
+                        "held_receipt" if result.attempts == 0
+                        else result.failure_kind if result.failure_kind in {"auth", "ambiguous", "permanent", "blocked"}
+                        else "cancelled" if core.is_cancel_requested()
+                        else "retry_limit"
+                    )
                 emit(result.error_message or result.failure_kind)
                 core.request_cancel()
                 break
@@ -555,12 +587,6 @@ def run_post_actions(
         logger.error("Action batch stopped by %s: %s", type(error).__name__, error)
         state.reason = "storage_error" if isinstance(error, (OSError, ValueError)) or (journal is not None and journal._retain_lock) else "unexpected_error"
         core.request_cancel()
-        if isinstance(error, ActionNotSentError) and state.executing:
-            # Nothing was sent: keep the item resumable instead of holding it as ambiguous.
-            state.executing = False
-            if journal is not None and state.current is not None:
-                with suppress(Exception):
-                    journal.record(state.current, "pending")
         if state.current is not None and len(state.results) < state.index:
             result = state.current_result
             if state.executing:
@@ -575,7 +601,8 @@ def run_post_actions(
                     on_result(result)
         raise ActionBatchError(state.results, summary()) from None
     finally:
-        if state.reason == "completed" and len(state.results) < len(targets):
+        completed = len(state.results) == len(targets) and all(result.success for result in state.results)
+        if state.reason == "completed" and not completed:
             state.reason = "cancelled"
         report = summary()
         reason_labels = {"completed": tr("完了"), "cancelled": tr("中止"), "cooldown_limit": tr("通信休止の上限"),

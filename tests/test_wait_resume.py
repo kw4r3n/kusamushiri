@@ -670,3 +670,117 @@ with journal._recovery_guard():
             process.communicate("done\n", timeout=10)
     with ActionJournal(path, "fixture"):
         pass
+
+
+def test_rate_limit_during_proactive_pause_is_cleared_without_second_cooldown(monkeypatch, tmp_path):
+    core = FakeCore(monkeypatch)
+    summaries: list[dict[str, object]] = []
+    core.record_action_batch_summary = summaries.append
+    core.rate_limit_generation = 0
+    core.rate_limit_seen_at = 0.0
+    suspended = [False]
+    core.suspend_action_network = lambda _deadline: suspended.__setitem__(0, True)
+    core.resume_action_network = lambda: suspended.__setitem__(0, False)
+    item1, item2 = target(1), target(2)
+    fired = False
+
+    def wait_with_429(seconds):
+        nonlocal fired
+        core.waits.append((len(core.calls), seconds))
+        core.clock += seconds
+        if not fired:
+            fired = True
+            core.rate_limit_status = 429
+            core.rate_limit_generation += 1
+            core.rate_limit_seen_at = core.clock
+            core.rate_limit_retry_until = core.clock + 30
+        return False
+
+    core.wait_for_cancel = wait_with_429
+    policy = RetryPolicy(batch_size=1, batch_pause_seconds=10, cooldown_delay_seconds=0, max_cooldowns=1)
+    journal = ActionJournal(tmp_path / "progress.json", "fixture")
+    results = run_post_actions(core, [item1, item2], 0, policy, journal=journal)
+    assert [r.success for r in results] == [True, True]
+    assert core.rate_limit_status is None
+    assert not suspended[0]
+    assert summaries[-1]["stop_reason"] == "completed"
+    assert summaries[-1]["cooldowns"] == 0
+
+
+def test_cancel_during_cooldown_resume_records_cancelled(monkeypatch, tmp_path):
+    core = FakeCore(monkeypatch)
+    summaries: list[dict[str, object]] = []
+    core.record_action_batch_summary = summaries.append
+    liked1, liked2 = target(1, "like"), target(2, "like")
+
+    def behavior(item):
+        if item == liked1:
+            return PostActionResult(item, "unlike", True, None)
+        core.rate_limit_status = 429
+        core.rate_limit_retry_until = core.clock + 10
+        return PostActionResult(item, "unlike", False, "limited", "retryable", rate_limit_scope="mutation")
+
+    core.behavior = behavior
+    core.resume_action_network = core.request_cancel
+    journal = ActionJournal(tmp_path / "progress.json", "fixture")
+    results = run_post_actions(core, [liked1, liked2], 0, RetryPolicy(), journal=journal)
+    assert len(results) == 2 and results[0].success and not results[1].success
+    assert journal.stop_reason == "cancelled"
+    assert summaries[-1]["stop_reason"] == "cancelled"
+    assert journal.previous_result(liked1) is not None and journal.previous_result(liked1).success
+
+
+def test_action_journal_wal_appends_replays_and_compacts(monkeypatch, tmp_path):
+    path = tmp_path / "action-progress.json"
+    journal = ActionJournal(path, "fixture")
+    writes = []
+    original_write = journal._write
+
+    def spy_write():
+        writes.append(True)
+        return original_write()
+
+    monkeypatch.setattr(journal, "_write", spy_write)
+    with journal:
+        journal.record(target(1), "inflight")
+        journal.record(target(1), "success")
+        journal.record(target(1), "success")  # unchanged skip
+        journal.record(target(2), "success", count_completion=False)
+        assert writes == []
+        assert journal._wal_path.exists()
+        # Crash simulation before __exit__: a fresh journal reads WAL state.
+        replayed = ActionJournal(path, "fixture")
+        status = replayed.status()
+        assert status["states"] == {"success": 2}
+        assert replayed.completed_since_pause == 1
+        assert replayed.entries == {"post:1": "success", "post:2": "success"}
+    # __exit__ compacted the WAL into the main JSON and deleted the WAL file.
+    assert len(writes) == 1
+    assert path.exists() and not journal._wal_path.exists()
+    reloaded = ActionJournal(path, "fixture")
+    reloaded._load()
+    assert reloaded.entries == {"post:1": "success", "post:2": "success"}
+    assert reloaded.completed_since_pause == 1
+
+
+@pytest.mark.parametrize(
+    "bad_wal",
+    [
+        "{not json\n",
+        '{"k":"post:1","s":"success","c":true}',  # missing trailing newline (truncated)
+        '{"k":"bad:1","s":"success","c":true}\n',
+        '{"k":"post:1","s":"unknown_state","c":true}\n',
+        '{"k":"post:1","s":"success","c":1}\n',
+        '{"k":"post:1","s":"success"}\n',
+        '{"k":"post:1","s":"success","c":true,"extra":1}\n',
+        "\n",
+    ],
+)
+def test_corrupt_wal_fails_closed(tmp_path, bad_wal):
+    path = tmp_path / "action-progress.json"
+    journal = ActionJournal(path, "fixture")
+    journal._wal_path.write_text(bad_wal, encoding="utf-8")
+    with pytest.raises(ValueError):
+        journal.status()
+    with pytest.raises(ValueError), ActionJournal(path, "fixture"):
+        pass

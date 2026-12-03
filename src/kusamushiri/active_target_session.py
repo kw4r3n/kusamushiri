@@ -86,10 +86,6 @@ class ActiveTargetSession:
             raise TargetReadStopError("session_changed")
         if page.is_closed() or not browser.is_connected():
             raise TargetReadStopError("page_closed")
-        if target_required and page.url != self.url:
+        if target_required and page.url.casefold() != self.url.casefold():
             raise TargetReadStopError("target_page_mismatch")
         return now
-
-    def hold(self) -> None:
-        self.manager.action_control_failed = True
-        self.core.request_cancel()

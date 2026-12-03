@@ -30,6 +30,7 @@ def _pid_namespace() -> str | None:
 
 
 STATES = {"inflight", "success", "retryable", "permanent", "auth", "ambiguous", "pending", "blocked"}
+_KEY_PATTERN = re.compile(r"(?:post|repost|like):[0-9]+")
 
 
 class ActionJournal:
@@ -41,6 +42,7 @@ class ActionJournal:
         self.cooldown_reason = ""
         self.completed_since_pause = 0
         self._lock_path = path.with_name(path.name + ".lock")
+        self._wal_path = path.with_name(path.name + ".wal")
         self._retain_lock = False
         self._lock_owned = False
         self.stop_reason = ""
@@ -96,9 +98,13 @@ class ActionJournal:
         return self
 
     def __exit__(self, typ: type[BaseException] | None, value: BaseException | None, tb: TracebackType | None) -> None:
-        if not self._retain_lock:
-            self._lock_path.unlink()
-        self._lock_owned = False
+        try:
+            if not self._retain_lock and self._wal_path.exists():
+                self._write()
+        finally:
+            if not self._retain_lock:
+                self._lock_path.unlink()
+            self._lock_owned = False
 
     def _sync_directory(self) -> None:
         if os.name == "posix":
@@ -131,38 +137,79 @@ class ActionJournal:
             raise
 
     def _load(self) -> None:
+        entries: dict[str, str] = {}
+        completed = 0
+        cooldown_until = 0.0
+        cooldown_reason = ""
+        stop_reason = ""
+        viewer: str | None = None
         try:
             data = json.loads(self.path.read_text())
         except FileNotFoundError:
-            return
-        if not isinstance(data, dict) or data.get("version") != 1 or data.get("scope") != self.scope:
-            raise ValueError("Action journal version/profile mismatch; no action was started")
-        entries = data.get("entries")
-        deadline = data.get("cooldown_until", 0)
-        if (
-            not isinstance(entries, dict)
-            or not all(isinstance(k, str) and re.fullmatch(r"(?:post|repost|like):[0-9]+", k) and isinstance(v, str) and v in STATES for k, v in entries.items())
-            or isinstance(deadline, bool)
-            or not isinstance(deadline, (int, float))
-            or not math.isfinite(deadline)
-            or deadline < 0
-        ):
-            raise ValueError("Invalid action journal; no action was started")
-        completed = data.get("completed_since_pause", 0)
-        if isinstance(completed, bool) or not isinstance(completed, int) or completed < 0:
-            raise ValueError("Invalid completion counter; no action was started")
-        self.completed_since_pause = completed
+            data = None
+        if data is not None:
+            if not isinstance(data, dict) or data.get("version") != 1 or data.get("scope") != self.scope:
+                raise ValueError("Action journal version/profile mismatch; no action was started")
+            raw_entries = data.get("entries")
+            deadline = data.get("cooldown_until", 0)
+            if (
+                not isinstance(raw_entries, dict)
+                or not all(isinstance(k, str) and _KEY_PATTERN.fullmatch(k) and isinstance(v, str) and v in STATES for k, v in raw_entries.items())
+                or isinstance(deadline, bool)
+                or not isinstance(deadline, (int, float))
+                or not math.isfinite(deadline)
+                or deadline < 0
+            ):
+                raise ValueError("Invalid action journal; no action was started")
+            raw_completed = data.get("completed_since_pause", 0)
+            if isinstance(raw_completed, bool) or not isinstance(raw_completed, int) or raw_completed < 0:
+                raise ValueError("Invalid completion counter; no action was started")
+            raw_cooldown_reason = data.get("cooldown_reason", "")
+            if not isinstance(raw_cooldown_reason, str) or len(raw_cooldown_reason) > 512:
+                raise ValueError("Invalid cooldown reason; no action was started")
+            raw_stop_reason = data.get("stop_reason", "")
+            raw_viewer = data.get("viewer")
+            if not isinstance(raw_stop_reason, str) or len(raw_stop_reason) > 512 or raw_viewer is not None and (not isinstance(raw_viewer, str) or re.fullmatch(r"[A-Za-z0-9_]{1,15}", raw_viewer) is None):
+                raise ValueError("Invalid journal stop reason/viewer; no action was started")
+            entries = dict(raw_entries)
+            completed = raw_completed
+            cooldown_reason = raw_cooldown_reason
+            cooldown_until = float(deadline)
+            stop_reason, viewer = raw_stop_reason, raw_viewer
+        completed = self._replay_wal(entries, completed)
         self.entries = entries
-        reason = data.get("cooldown_reason", "")
-        if not isinstance(reason, str) or len(reason) > 512:
-            raise ValueError("Invalid cooldown reason; no action was started")
-        self.cooldown_reason = reason
-        self.cooldown_until = float(deadline)
-        reason = data.get("stop_reason", "")
-        viewer = data.get("viewer")
-        if not isinstance(reason, str) or len(reason) > 512 or viewer is not None and (not isinstance(viewer, str) or re.fullmatch(r"[A-Za-z0-9_]{1,15}", viewer) is None):
-            raise ValueError("Invalid journal stop reason/viewer; no action was started")
-        self.stop_reason, self.viewer = reason, viewer
+        self.completed_since_pause = completed
+        self.cooldown_reason = cooldown_reason
+        self.cooldown_until = cooldown_until
+        self.stop_reason, self.viewer = stop_reason, viewer
+
+    def _replay_wal(self, entries: dict[str, str], completed: int) -> int:
+        try:
+            raw = self._wal_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return completed
+        if not raw:
+            return completed
+        if not raw.endswith("\n"):
+            raise ValueError("Invalid action journal WAL; no action was started")
+        for line in raw[:-1].split("\n"):
+            item = json.loads(line)
+            if not isinstance(item, dict) or set(item.keys()) != {"k", "s", "c"}:
+                raise ValueError("Invalid action journal WAL; no action was started")
+            key, state, count = item["k"], item["s"], item["c"]
+            if (
+                not isinstance(key, str)
+                or _KEY_PATTERN.fullmatch(key) is None
+                or not isinstance(state, str)
+                or state not in STATES
+                or type(count) is not bool
+            ):
+                raise ValueError("Invalid action journal WAL; no action was started")
+            if entries.get(key) != state:
+                if count and state == "success":
+                    completed += 1
+                entries[key] = state
+        return completed
 
     def _write_lock(self, state: str) -> None:
         if not self._lock_owned:
@@ -259,16 +306,35 @@ class ActionJournal:
             attempts=0,
         )
 
+    def _append_wal(self, key: str, state: str, count_completion: bool) -> None:
+        line = json.dumps({"k": key, "s": state, "c": count_completion}, separators=(",", ":")) + "\n"
+        created = False
+        try:
+            try:
+                fd = os.open(self._wal_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                created = True
+            except FileExistsError:
+                fd = os.open(self._wal_path, os.O_WRONLY | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(line)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if created:
+                self._sync_directory()
+        except BaseException:
+            self._retain_lock = True
+            raise
+
     def record(self, target: PostActionTarget, state: str, *, count_completion: bool = True) -> None:
         if state not in STATES:
             raise ValueError("Invalid action state")
         key = self.key(target)
         if self.entries.get(key) == state:
-            return  # Already durable; rewriting the whole journal per item makes long batches quadratic.
+            return  # Already durable; skip redundant WAL append.
+        self._append_wal(key, state, count_completion)
         if count_completion and state == "success":
             self.completed_since_pause += 1
         self.entries[key] = state
-        self._write()
 
     def forget_successes(self, keys: Iterable[str]) -> None:
         """Prune redundant receipts; the caller persists the batch state once."""
@@ -310,6 +376,8 @@ class ActionJournal:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp_name, self.path)
+            with contextlib.suppress(FileNotFoundError):
+                self._wal_path.unlink()
             self._sync_directory()
             self._write_lock("ready")
             self._retain_lock = retained

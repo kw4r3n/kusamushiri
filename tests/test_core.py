@@ -760,3 +760,24 @@ def test_stale_page_identity_is_checked_after_target_load_not_before(monkeypatch
                                          identity_check=lambda: False)
     assert calls == [False]
     assert result.failure_kind != "blocked"
+
+
+def test_resume_identity_verifies_archive_fallback_url_from_loaded_page(monkeypatch) -> None:
+    core = XDeleterCore()
+    page = SimpleNamespace(url="https://x.com/Tester/status/123", is_closed=lambda: False)
+    core._browser.page = page
+    core._action_viewer = "tester"
+    monkeypatch.setattr(core, "is_logged_in", lambda: True)
+    monkeypatch.setattr(core, "get_logged_in_username", lambda: "Tester")
+    archive_target = PostActionTarget("https://x.com/i/status/123", "post")
+
+    assert core._resume_identity(archive_target) is True
+
+    page.url = "https://x.com/other/status/123"
+    assert core._resume_identity(archive_target) is False
+
+    page.url = "https://x.com/tester/status/999"
+    assert core._resume_identity(archive_target) is False
+
+    page.url = "https://x.com/i/status/123"
+    assert core._resume_identity(archive_target) is False

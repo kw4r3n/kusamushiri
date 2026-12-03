@@ -377,13 +377,6 @@ ENGLISH: Final[dict[str, str]] = {
     "ユーザー名は1〜15文字の英数字またはアンダースコアで指定してください。": (
         "Usernames must be 1 to 15 letters, numbers or underscores."
     ),
-    "media_filter は all / with_media / without_media のいずれかで指定してください。": (
-        "media_filter must be all, with_media or without_media."
-    ),
-    "search_mode は profile / search のいずれかで指定してください。": "search_mode must be profile or search.",
-    "post_kind_filter は posts / reposts / all / likes のいずれかで指定してください。": (
-        "post_kind_filter must be posts, reposts, all or likes."
-    ),
     "保存先の拡張子は .csv または .json を指定してください。": "The file extension must be .csv or .json.",
     # Archive import
     "X のアーカイブから読み込み": "Load from X archive",

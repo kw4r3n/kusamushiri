@@ -58,9 +58,6 @@ MAX_SCROLL_ATTEMPTS = 50
 EMPTY_STATE_SCROLL_Y = 1_000  # Smaller scroll when no articles visible (avoids overshoot)
 COLLECTION_SCROLL_Y = 1_500  # Scroll distance during active collection (triggers incremental load)
 MAX_STABLE_SCROLL_CYCLES = 3
-VALID_MEDIA_FILTERS = {"all", "with_media", "without_media"}
-VALID_SEARCH_MODES = {"profile", "search"}
-VALID_POST_KIND_FILTERS = {"posts", "reposts", "all", "likes"}
 LIKES_PATH = "likes"
 SEARCH_EMPTY_STATE_MARKERS = (
     "No results for",
@@ -482,15 +479,6 @@ class XDeleterCore:
             logger.debug("Failed to inspect search page text: %s", error)
             return None
 
-    def _validate_collect_filters(self, request: CollectRequest) -> None:
-        request.validate()
-        if request.media_filter not in VALID_MEDIA_FILTERS:
-            raise ValueError(tr("media_filter は all / with_media / without_media のいずれかで指定してください。"))
-        if request.search_mode not in VALID_SEARCH_MODES:
-            raise ValueError(tr("search_mode は profile / search のいずれかで指定してください。"))
-        if request.post_kind_filter not in VALID_POST_KIND_FILTERS:
-            raise ValueError(tr("post_kind_filter は posts / reposts / all / likes のいずれかで指定してください。"))
-
     def _build_collection_url(self, normalized_username: str, request: CollectRequest) -> str:
         if request.post_kind_filter == "likes":
             # Liked posts are listed only on the account's own likes timeline.
@@ -852,7 +840,7 @@ class XDeleterCore:
         """
         page = self._require_page()
         self.collection_limit_reached = False
-        self._validate_collect_filters(request)
+        request.validate()
         normalized_username = self._normalize_username(request.username)
 
         logger.info(
@@ -1017,9 +1005,19 @@ class XDeleterCore:
         if not self.is_logged_in() or (self.get_logged_in_username() or "").casefold() != expected.casefold():
             return False
         if target is not None and target.kind == "post":
-            from kusamushiri.parsing import extract_post_author_username
+            from kusamushiri.parsing import extract_post_author_username, extract_post_id
 
-            return (extract_post_author_username(target.url) or "").casefold() == expected.casefold()
+            author = extract_post_author_username(target.url) or ""
+            if author.casefold() == "i":
+                # Archive fallback URLs (https://x.com/i/status/<id>) redirect to the real author URL.
+                target_id = extract_post_id(target.url)
+                page_url = getattr(page, "url", "")
+                if not isinstance(page_url, str) or not target_id or extract_post_id(page_url) != target_id:
+                    return False
+                author = extract_post_author_username(page_url) or ""
+                if author.casefold() == "i":
+                    return False
+            return author.casefold() == expected.casefold()
         return True
 
     def execute_post_action(self, target: PostActionTarget) -> PostActionResult:

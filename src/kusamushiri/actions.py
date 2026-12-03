@@ -16,7 +16,7 @@ from kusamushiri.logger import logger
 from kusamushiri.models import FailureKind, PostActionResult, PostActionTarget, PostKind
 from kusamushiri.network_diagnostics import NetworkDiagnostics
 from kusamushiri.parsing import USERNAME_PATTERN, extract_post_id
-from kusamushiri.rate_limits import classify_rate_limit
+from kusamushiri.rate_limits import WEB_HOSTS, classify_rate_limit
 from kusamushiri.retry import parse_retry_after
 from kusamushiri.view_cache import PendingView
 
@@ -328,6 +328,33 @@ _DELETED_TOMBSTONE_TEXTS = ("was deleted by the post author", "was deleted by th
 _MAX_TARGET_READ_BYTES = 2_097_152
 
 
+def _is_target_navigation_response(response: Response, target_url: str, post_id: str) -> bool:
+    """Whether the response is a document navigation to this target post URL."""
+    try:
+        parsed = urlparse(response.url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in WEB_HOSTS:
+            return False
+        request = getattr(response, "request", None)
+        resource_type = getattr(request, "resource_type", None)
+        if isinstance(resource_type, str) and resource_type != "document":
+            return False
+        method = getattr(request, "method", None)
+        if isinstance(method, str) and method.upper() != "GET":
+            return False
+        path = parsed.path.rstrip("/")
+        target_path = urlparse(target_url).path.rstrip("/")
+        if path.casefold() == target_path.casefold():
+            return True
+        return (
+            bool(post_id)
+            and re.fullmatch(r"/[A-Za-z0-9_]{1,15}/status/[0-9]+", path) is not None
+            and extract_post_id(response.url) == post_id
+        )
+    except Exception:
+        return False
+
+
 def _is_target_read_response_for_post(response: Response, post_id: str) -> bool:
     """Whether the response is a GET of TweetDetail/TweetResultByRestId for exactly this post."""
     try:
@@ -568,6 +595,8 @@ def execute_post_action(
     mutation = {"post": DELETE_POST_MUTATION, "repost": UNDO_REPOST_MUTATION, "like": UNLIKE_MUTATION}[target.kind]
     requests: list[Request] = []
     responses: list[Response] = []
+    target_post_id = extract_post_id(target.url)
+    target_gone_responses: list[Response] = []
     classify_http = diagnostics.http_failure_for if diagnostics is not None else http_failure
     evidence = ActionEvidence(should_cancel=should_cancel, rate_limit_pending=rate_limit_pending, diagnostics=diagnostics,
                               reuse_view=reuse_view, on_target_loaded=on_target_loaded, identity_check=identity_check,
@@ -585,6 +614,11 @@ def execute_post_action(
         host = urlparse(response.url).hostname or ""
         if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
             responses.append(response)
+            if response.status in {404, 410} and (
+                _is_target_navigation_response(response, target.url, target_post_id)
+                or _is_target_read_response_for_post(response, target_post_id)
+            ):
+                target_gone_responses.append(response)
             rate_blocks = response.status in {420, 429} and rate_limit_blocking(response)
             if response.status in {401, 403} or rate_blocks:
                 evidence.blocked = True
@@ -676,13 +710,14 @@ def execute_post_action(
             else:
                 statuses = {response.status for response in responses
                             if response.status not in {420, 429} or rate_limit_blocking(response)}
+                rate_blocked_deleted = evidence.already_deleted and evidence.rate_blocked
                 if statuses & {401, 403}:
                     kind = "auth" if failure_evidence is not None and failure_evidence.auth_confirmed else "blocked"
                 elif evidence.cancelled:
                     kind = "retryable"
-                elif statuses & {404, 410}:
+                elif target_gone_responses and not evidence.rate_blocked:
                     kind = "permanent"
-                elif statuses & {420, 429, 500, 502, 503, 504} or evidence.transient_before_submission:
+                elif statuses & {420, 429, 500, 502, 503, 504} or evidence.transient_before_submission or rate_blocked_deleted:
                     kind = "retryable"
                     retry_after = max((parse_retry_after(r.headers.get("retry-after")) or 0.0
                                        for r in responses if r.status in {420, 429, 503}), default=0.0) or None
@@ -704,7 +739,14 @@ def execute_post_action(
                                            key=lambda pair: priority[pair[0]])
         if mutation_rate_refused:
             rate_scope, rate_endpoint = "mutation", mutation
-        deferred = not success and not evidence.submitted and not requests and (evidence.rate_blocked or evidence.view_reuse_invalid) and kind not in {"auth", "ambiguous", "blocked"} and not any(response.status in {404, 410} for response in responses)
+        deferred = (
+            not success
+            and not evidence.submitted
+            and not requests
+            and (evidence.rate_blocked or evidence.view_reuse_invalid)
+            and kind not in {"auth", "ambiguous", "blocked"}
+            and (not target_gone_responses or evidence.rate_blocked)
+        )
         if deferred:
             kind = "retryable"
             if not evidence.view_reuse_invalid:

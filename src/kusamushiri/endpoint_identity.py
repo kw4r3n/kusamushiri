@@ -5,11 +5,10 @@ from collections.abc import Mapping
 from urllib.parse import urlparse
 
 from kusamushiri.public_endpoint_catalog import FIXED_ROUTES, PUBLIC_OPERATIONS
+from kusamushiri.rate_limits import API_HOSTS, WEB_HOSTS
 
 GRAPHQL_TEMPLATE = "/i/api/graphql/{query_id}/{operation}"
 ROUTE_TEMPLATES = frozenset(path for _, path in FIXED_ROUTES)
-_API_HOSTS = frozenset({"api.x.com", "api.twitter.com"})
-_WEB_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.com"})
 _GRAPH_PATH = re.compile(r"/i/api/graphql/[A-Za-z0-9_-]{1,128}/([A-Za-z][A-Za-z0-9_]{0,79})")
 
 
@@ -25,17 +24,17 @@ def public_identity(url: object, method: object) -> dict[str, object]:
     try:
         parsed = urlparse(url)
         host = parsed.hostname
-        if parsed.scheme != "https" or parsed.params or host not in _WEB_HOSTS | _API_HOSTS:
+        if parsed.scheme != "https" or parsed.params or host not in WEB_HOSTS | API_HOSTS:
             return unavailable
         if parsed.netloc.lower() not in {host, host + ":443"}:
             return unavailable
-        graph = _GRAPH_PATH.fullmatch(parsed.path) if host in _WEB_HOSTS else None
+        graph = _GRAPH_PATH.fullmatch(parsed.path) if host in WEB_HOSTS else None
         if graph and graph.group(1) in PUBLIC_OPERATIONS:
             return {"identity_status": "public_operation", "public_operation": graph.group(1),
                     "route_template": GRAPHQL_TEMPLATE}
         if (method, parsed.path) in FIXED_ROUTES and (
-            (host in _API_HOSTS and parsed.path.startswith("/1.1/"))
-            or (host in _WEB_HOSTS and parsed.path.startswith("/i/api/"))
+            (host in API_HOSTS and parsed.path.startswith("/1.1/"))
+            or (host in WEB_HOSTS and parsed.path.startswith("/i/api/"))
         ):
             return {"identity_status": "fixed_route", "route_template": parsed.path}
     except (ValueError, UnicodeError):

@@ -196,6 +196,27 @@ def test_mutation_is_admitted_once_and_only_while_armed(recorder):
     assert send() and policy.mutations == 1
 
 
+def test_retry_of_same_target_gets_a_fresh_mutation_admission(recorder):
+    trace, _ = recorder
+    context = Context()
+    policy, _ = armed_policy(trace, "enforce", context=context)
+
+    def send():
+        request = FakeRequest(GRAPH + "DeleteTweet", "POST")
+        policy.observe(request)
+        route = Route(request)
+        context.handler(route)
+        return route.continued
+
+    policy.begin_operation(("post", TARGET))
+    trace.phase("mutation_submit")
+    assert send() and policy.mutations == 1
+    policy.begin_operation(("post", TARGET))  # retry after an explicit refusal
+    assert policy.mutations == 0 and policy.blocked == 0
+    trace.phase("mutation_submit")
+    assert send()
+
+
 def test_unobserved_route_is_decided_never_admitted_blindly(recorder):
     trace, events = recorder
     context = Context()

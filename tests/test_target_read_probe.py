@@ -418,3 +418,11 @@ def test_exception_output_is_closed_and_sanitized(session, monkeypatch):
 def test_untrusted_result_fields_rejected(result):
     with pytest.raises(ValueError, match="invalid_result"):
         result.safe_fields()
+
+
+def test_probe_accepts_case_different_handle_in_page_url(session):
+    core, _, page = session
+    page.url = "https://x.com/Author/status/123"
+    page.article.links = Links(["/Author/status/123"])
+    result = run(core)
+    assert result.matched and result.reason == "matched"

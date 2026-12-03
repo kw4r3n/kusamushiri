@@ -183,3 +183,43 @@ def test_enforce_skips_a_deleted_post_instead_of_blocking(monkeypatch, tmp_path)
     assert len(results) == 2 and all(r.success and r.already_deleted for r in results) and not page.clicks
     assert core.last_action_batch_summary["stop_reason"] == "completed"
     assert core.last_action_batch_summary["skipped"] == 2 and journal.completed_since_pause == 0
+
+
+def test_unrelated_subrequest_404_with_429_stays_deferred(monkeypatch):
+    unrelated = SimpleNamespace(
+        url="https://api.x.com/1.1/unrelated/missing.json",
+        status=404,
+        request=SimpleNamespace(url="https://api.x.com/1.1/unrelated/missing.json", method="GET", resource_type="xhr"),
+        headers={},
+    )
+    limited = SimpleNamespace(
+        url=GRAPH + "HomeTimeline",
+        status=429,
+        request=SimpleNamespace(url=GRAPH + "HomeTimeline", method="GET", resource_type="xhr"),
+        headers={"retry-after": "60"},
+    )
+    _, result = run(monkeypatch, [unrelated, limited])
+    assert not result.success and result.deferred and result.failure_kind == "retryable"
+
+
+def test_unrelated_subrequest_404_with_timeout_stays_retryable(monkeypatch):
+    unrelated = SimpleNamespace(
+        url="https://x.com/i/api/graphql/hash/ViewerBadgeCounts",
+        status=404,
+        request=SimpleNamespace(url="https://x.com/i/api/graphql/hash/ViewerBadgeCounts", method="GET", resource_type="xhr"),
+        headers={},
+    )
+    _, result = run(monkeypatch, [unrelated])
+    assert not result.success and not result.deferred and result.failure_kind == "retryable"
+
+
+def test_target_404_alongside_rate_limit_prefers_deferral_over_permanent(monkeypatch):
+    limited = SimpleNamespace(
+        url=GRAPH + "TweetDetail",
+        status=429,
+        request=SimpleNamespace(url=GRAPH + "TweetDetail", method="GET", resource_type="xhr"),
+        headers={"retry-after": "60"},
+    )
+    _, result = run(monkeypatch, [limited, read(status=404)])
+    assert not result.success and not result.already_deleted
+    assert result.deferred and result.failure_kind == "retryable"
