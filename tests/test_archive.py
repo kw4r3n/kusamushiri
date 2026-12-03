@@ -288,3 +288,52 @@ def test_deleted_post_store_never_overwrites_an_unreadable_file(tmp_path: Path) 
     with pytest.raises(OSError):
         store.record(["3"])
     assert "trailing" in store.path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("bad_id", ["²", "１２３", "12²"])
+def test_non_ascii_digit_post_ids_are_rejected(tmp_path: Path, bad_id: str) -> None:
+    content = ytd("tweets", 0, [make_tweet(bad_id, "Wed Oct 10 20:19:24 +0000 2018")])
+    with pytest.raises(ArchiveError, match="valid id_str"):
+        load_archive_posts(write_folder(tmp_path, {"tweets.js": content}))
+
+
+def test_retweet_detection_requires_native_colon_prefix(tmp_path: Path) -> None:
+    entries = [
+        make_tweet("1", "Wed Oct 10 20:19:24 +0000 2018", "RT @alice thanks"),
+        make_tweet("2", "Wed Oct 10 20:19:25 +0000 2018", "RT @alice: x"),
+    ]
+    files = {"tweets.js": ytd("tweets", 0, entries), "account.js": ytd("account", 0, [{"account": {"username": "owner"}}])}
+    posts = {post.id: post for post in load_archive_posts(write_folder(tmp_path, files))}
+
+    assert posts["1"].kind == "post"
+    assert posts["1"].author_username == "owner"
+    assert posts["2"].kind == "repost"
+    assert posts["2"].author_username == "alice"
+
+
+def test_corrupted_deflate_stream_raises_archive_error(tmp_path: Path) -> None:
+    zip_path = tmp_path / "corrupt.zip"
+    payload = ytd("tweets", 0, [make_tweet("1", "Wed Oct 10 20:19:24 +0000 2018", "hello " * 200)])
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("data/tweets.js", payload)
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        info = archive.getinfo("data/tweets.js")
+        data_offset = info.header_offset + 30 + len(info.filename) + len(info.extra)
+    raw = bytearray(zip_path.read_bytes())
+    # Corrupt compressed bytes so zlib raises zlib.error during decompression.
+    for index in range(data_offset, min(data_offset + 16, len(raw))):
+        raw[index] ^= 0xFF
+    zip_path.write_bytes(raw)
+
+    with pytest.raises(ArchiveError, match="Could not read"):
+        load_archive_posts(zip_path)
+
+
+def test_oversized_zip_member_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kusamushiri import archive as archive_module
+
+    zip_path = write_zip(tmp_path / "big.zip", {"tweets.js": ytd("tweets", 0, PART0)})
+    monkeypatch.setattr(archive_module, "MAX_ARCHIVE_MEMBER_BYTES", 32)
+
+    with pytest.raises(ArchiveError, match="size limit"):
+        load_archive_posts(zip_path)

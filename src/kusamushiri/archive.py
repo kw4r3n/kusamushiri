@@ -7,6 +7,7 @@ import html
 import json
 import re
 import zipfile
+import zlib
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -21,7 +22,9 @@ FALLBACK_USERNAME: Final = "i"
 TWEETS_FILE_PATTERN: Final = re.compile(r"^tweets?(?:-part(\d+))?\.js$")
 ACCOUNT_FILE_NAME: Final = "account.js"
 YTD_PREFIX_PATTERN: Final = re.compile(r"^\s*window\.YTD\.[A-Za-z0-9_]+\.part\d+\s*=\s*")
-RETWEET_TEXT_PATTERN: Final = re.compile(r"^RT @([A-Za-z0-9_]{1,15})")
+RETWEET_TEXT_PATTERN: Final = re.compile(r"^RT @([A-Za-z0-9_]{1,15}): ")
+# Guard against zip bombs while staying well above realistic tweets.js part sizes.
+MAX_ARCHIVE_MEMBER_BYTES: Final = 512 * 1024 * 1024
 # created_at は "Wed Oct 10 20:19:24 +0000 2018" 形式。%b はロケール依存なので月名は自前で引く。
 MONTHS: Final = {
     name: index
@@ -83,7 +86,7 @@ def load_archive_posts(
                 for entry in _iter_ytd_array(source.read(name)):
                     created_at, record = _build_record(entry, username, name)
                     records[record.id] = (created_at, record)
-    except (zipfile.BadZipFile, OSError, UnicodeDecodeError, RuntimeError) as error:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, OSError, UnicodeDecodeError, RuntimeError) as error:
         raise ArchiveError(f"Could not read archive {path}: {error}") from error
 
     return [record for _, record in sorted(records.values(), key=_sort_key, reverse=True)]
@@ -160,6 +163,17 @@ def _tweet_file_order(name: str) -> int:
     return int(match.group(1)) if match and match.group(1) else 0
 
 
+def _read_zip_member(archive: zipfile.ZipFile, name: str) -> _ArchiveFile:
+    info = archive.getinfo(name)
+    if info.file_size > MAX_ARCHIVE_MEMBER_BYTES:
+        raise ArchiveError(f"Archive member {name} exceeds size limit ({info.file_size} bytes)")
+    with archive.open(info) as member:
+        raw = member.read(MAX_ARCHIVE_MEMBER_BYTES + 1)
+    if len(raw) > MAX_ARCHIVE_MEMBER_BYTES:
+        raise ArchiveError(f"Archive member {name} exceeds size limit")
+    return _ArchiveFile(name, raw.decode("utf-8-sig"))
+
+
 @contextmanager
 def _open_archive(path: Path) -> Iterator[_ArchiveSource]:
     if path.is_dir():
@@ -184,7 +198,7 @@ def _open_archive(path: Path) -> Iterator[_ArchiveSource]:
         yield _ArchiveSource(
             sorted((name for name in members if TWEETS_FILE_PATTERN.match(PurePosixPath(name).name)), key=_tweet_file_order),
             next((name for name in members if PurePosixPath(name).name == ACCOUNT_FILE_NAME), None),
-            lambda name: _ArchiveFile(name, archive.read(name).decode("utf-8-sig")),
+            lambda name: _read_zip_member(archive, name),
         )
 
 
@@ -271,7 +285,7 @@ def _build_record(entry: dict[str, Any], username: str, source_name: str) -> tup
     if not isinstance(tweet, dict):
         raise ArchiveError(f"Unexpected tweet entry in {source_name}")
     post_id = tweet.get("id_str") or tweet.get("id")
-    if not isinstance(post_id, str) or not post_id.isdigit():
+    if not isinstance(post_id, str) or not (post_id.isascii() and post_id.isdecimal()):
         raise ArchiveError(f"Tweet without a valid id_str in {source_name}")
 
     text = tweet.get("full_text") or tweet.get("text") or ""
