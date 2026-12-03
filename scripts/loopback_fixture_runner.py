@@ -345,12 +345,23 @@ def terminate_owned(process, owned: dict[int, OwnedProcess]) -> bool:
     return owned_exited(owned)
 
 
-def supervise(output: Path) -> int:
-    output.mkdir(parents=True, exist_ok=False)
+def _worker_env(scratch: Path) -> dict[str, str]:
     # Do not pass unrelated auth tokens/proxy credentials to the fixture child.
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "TZ", "HOME") if key in os.environ}
-    env.update(PYTHONDONTWRITEBYTECODE="1", PLAYWRIGHT_BROWSERS_PATH="/home/kw4/.cache/ms-playwright")
+    env.update(
+        PYTHONDONTWRITEBYTECODE="1",
+        PLAYWRIGHT_BROWSERS_PATH=os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache" / "ms-playwright"),
+    )
     env["NO_PROXY"] = "127.0.0.1"
+    for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
+        env[f"XDG_{kind}_HOME"] = str(scratch / kind.lower())
+    env["TMPDIR"] = str(scratch)
+    env["PYTHONPATH"] = str(ROOT / "src")
+    return env
+
+
+def supervise(output: Path) -> int:
+    output.mkdir(parents=True, exist_ok=False)
     record = {"scope": "unauthenticated-loopback-only", "hard_wall_seconds": WALL_SECONDS, "native_verified": False,
               "cleanup_complete": False, "security_bypass": False, "auth_state_used": False}
     owned: dict[int, OwnedProcess] = {}
@@ -359,10 +370,7 @@ def supervise(output: Path) -> int:
         (output / "result.json").write_text(json.dumps(record, indent=2) + "\n")
         return 1
     scratch = Path(tempfile.mkdtemp(prefix="owned-local-", dir=output))
-    for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
-        env[f"XDG_{kind}_HOME"] = str(scratch / kind.lower())
-    env["TMPDIR"] = str(scratch)
-    env["PYTHONPATH"] = str(ROOT / "src")
+    env = _worker_env(scratch)
     with (output / "worker.stdout").open("w") as stdout, (output / "worker.stderr").open("w") as stderr:
         try:
             process = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--worker", "--output", str(output)],

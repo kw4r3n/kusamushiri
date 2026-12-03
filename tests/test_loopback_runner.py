@@ -117,3 +117,42 @@ def test_watchdog_stack_preserves_python_stall_function_without_local_values(tmp
     assert result.returncode == 0
     text = stack.read_text()
     assert 'local_fixture_stall' in text and 'AUTH_STACK_CANARY' not in text
+
+
+def test_worker_env_uses_configured_or_home_playwright_browsers_path(tmp_path, monkeypatch):
+    fake_home = tmp_path / "custom-home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.setenv("SECRET_TOKEN", "must-not-leak")
+
+    default_env = runner._worker_env(tmp_path / "scratch")
+    assert default_env["PLAYWRIGHT_BROWSERS_PATH"] == str(fake_home / ".cache" / "ms-playwright")
+    assert "SECRET_TOKEN" not in default_env
+    assert default_env["NO_PROXY"] == "127.0.0.1"
+
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/opt/pw-browsers")
+    custom_env = runner._worker_env(tmp_path / "scratch")
+    assert custom_env["PLAYWRIGHT_BROWSERS_PATH"] == "/opt/pw-browsers"
+
+
+def test_shell_wrapper_uses_repo_relative_interpreter_without_hardcoded_home(tmp_path):
+    wrapper = Path(__file__).resolve().parents[1] / "scripts" / "run-loopback-fixture.sh"
+    script_text = wrapper.read_text(encoding="utf-8")
+    assert "/home/" not in script_text
+
+    # Verify the wrapper picks ../.venv/bin/python when present and passes arguments through.
+    scripts_dir = tmp_path / "scripts"
+    venv_bin = tmp_path / ".venv" / "bin"
+    scripts_dir.mkdir(parents=True)
+    venv_bin.mkdir(parents=True)
+    copied = scripts_dir / "run-loopback-fixture.sh"
+    copied.write_text(script_text, encoding="utf-8")
+    copied.chmod(0o755)
+    (scripts_dir / "loopback_fixture_runner.py").write_text("", encoding="utf-8")
+    fake_python = venv_bin / "python"
+    fake_python.write_text("#!/bin/sh\nprintf 'VENV:%s\\n' \"$*\"\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+
+    result = subprocess.run(["sh", str(copied), "--inspect"], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0
+    assert result.stdout.strip() == f"VENV:-B {scripts_dir / 'loopback_fixture_runner.py'} --inspect"
