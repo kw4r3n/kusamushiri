@@ -5,6 +5,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.03.1] - 2026-12-03
+
+### Fixed
+- Prevent horizontal overflow in the narrow GUI settings rail.
+- Harden post-action batches and action journal durability: write journal updates through a crash-safe
+  WAL compacted on exit (and accept WAL-only journals in `resolve` and `resume`), record unsent stops
+  as `pending` under the journal lock, preserve cancellation and prior stop reasons/receipts, reset
+  traffic-policy counters on retry, and resume networking cleanly after non-cooldown pauses.
+- Scope HTTP 404/410 already-deleted detection to target navigation/read responses (deferring when
+  rate-limited), compare target URLs case-insensitively, and resolve archive fallback `/i/status/<id>`
+  URLs from the loaded page before acting.
+- Unblock guarded GUI actions after failed batches, persist deleted-post and last-post stores on the
+  worker thread, guard archive loading and account switching, fix bulk table operations, validate
+  `older_than_days` upper bounds when loading recipes, and clarify single-post delete and
+  incomplete-batch dialogs.
+- Validate CLI targets, output paths, missing journals, non-TTY unfollow confirmations, and
+  recipe/retry options before starting the browser.
+- Harden CSV export formula neutralization with atomic writes, preserve damaged last-post cache files
+  instead of overwriting them, and tighten X archive retweet/ID checks and zip error/size handling.
+
 ## [0.4.0] - 2026-12-02
 
 - Drop the fixed 100-cycle cap on post collection: it now stops at `max_posts`, the end of the
