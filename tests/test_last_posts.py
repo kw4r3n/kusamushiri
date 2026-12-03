@@ -200,3 +200,28 @@ def test_store_remove_noop_does_not_create_a_cache(app_data_dir: Path) -> None:
     store = LastPostStore.for_account("work")
     store.remove(["missing"])
     assert not store.path.exists()
+
+
+@pytest.mark.parametrize("damaged", ["{not json", "[]", '{"accounts": []}'])
+def test_store_never_overwrites_a_damaged_file(app_data_dir: Path, damaged: str) -> None:
+    store = LastPostStore.for_account("work")
+    store.path.write_text(damaged, encoding="utf-8")
+
+    assert store.load() == {}
+    with pytest.raises(OSError, match="not overwriting"):
+        store.record([LastPostResult("alice", "2026-10-01T00:00:00+00:00")])
+    with pytest.raises(OSError, match="not overwriting"):
+        store.remove(["alice"])
+
+    assert store.path.read_text(encoding="utf-8") == damaged
+    assert [path.name for path in store.path.parent.iterdir()] == [STORE_FILE_NAME]
+
+
+def test_store_record_without_successes_does_not_write(app_data_dir: Path) -> None:
+    store = LastPostStore.for_account("work")
+    assert store.record([LastPostResult("alice", "2026-10-01T00:00:00+00:00", error_message="timeout")]) == {}
+    assert not store.path.exists()
+
+    store.path.write_text("{not json", encoding="utf-8")
+    assert store.record([LastPostResult("alice", "2026-10-01T00:00:00+00:00", error_message="timeout")]) == {}
+    assert store.path.read_text(encoding="utf-8") == "{not json"

@@ -178,16 +178,21 @@ class LastPostStore:
         return cls(get_account_profile_dir(account_name) / STORE_FILE_NAME)
 
     def load(self) -> dict[str, LastPostEntry]:
+        """Stored entries for display; an unreadable file reads as empty but is never overwritten."""
+        try:
+            return self._read()
+        except (OSError, ValueError) as error:
+            logger.warning("Ignoring unreadable last-post file %s: %s", self.path, error)
+            return {}
+
+    def _read(self) -> dict[str, LastPostEntry]:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError) as error:
-            logger.warning("Ignoring unreadable last-post file %s: %s", self.path, error)
-            return {}
         accounts = data.get("accounts") if isinstance(data, dict) else None
         if not isinstance(accounts, dict):
-            return {}
+            raise ValueError("accounts is not an object")
         entries: dict[str, LastPostEntry] = {}
         for username, value in accounts.items():
             if not isinstance(value, dict) or not isinstance(value.get("checked_at"), str):
@@ -201,23 +206,32 @@ class LastPostStore:
             )
         return entries
 
+    def _read_for_update(self) -> dict[str, LastPostEntry]:
+        try:
+            return self._read()
+        except ValueError as error:
+            # Replacing a damaged file would drop every result it still holds.
+            raise OSError(f"{self.path} is unreadable, not overwriting it: {error}") from error
+
     def record(self, results: Iterable[LastPostResult]) -> dict[str, LastPostEntry]:
         """Merge successful results into the file and return every stored entry.
 
-        Failed fetches keep the earlier result, if any.
+        Failed fetches keep the earlier result, if any. A damaged file raises OSError instead of being replaced.
         """
-        entries = self.load()
-        for result in results:
-            if result.success:
-                entries[result.username.casefold()] = LastPostEntry(
-                    checked_at=result.checked_at, last_post_at=result.last_post_at, note=result.note
-                )
+        successes = [result for result in results if result.success]
+        if not successes:
+            return self.load()
+        entries = self._read_for_update()
+        for result in successes:
+            entries[result.username.casefold()] = LastPostEntry(
+                checked_at=result.checked_at, last_post_at=result.last_post_at, note=result.note
+            )
         self._write(entries)
         return entries
 
     def remove(self, usernames: Iterable[str]) -> None:
         """Forget cached results for successfully unfollowed accounts."""
-        entries = self.load()
+        entries = self._read_for_update()
         removed = False
         for username in usernames:
             if entries.pop(username.casefold(), None) is not None:
