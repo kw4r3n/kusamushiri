@@ -1,9 +1,9 @@
 import json
 import threading
 from collections import Counter
-from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QDate, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDateEdit,
-    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QGridLayout,
@@ -46,7 +45,20 @@ from kusamushiri.follows import (
     UnfollowResult,
 )
 from kusamushiri.gui_follows import FollowListDialog, format_failures
-from kusamushiri.gui_table import URL_COLUMN_WIDTH, PostTableManager, ask_export_path, save_selected_with_dialog
+from kusamushiri.gui_ops_dialog import build_ops_dialog, build_policy_group
+from kusamushiri.gui_settings import (
+    apply_account_settings,
+    read_account_settings,
+    recipe_to_account_settings,
+    validate_recipe_controls,
+)
+from kusamushiri.gui_table import (
+    URL_COLUMN_WIDTH,
+    PostTableManager,
+    ask_export_path,
+    save_selected_with_dialog,
+    suspend_table_updates,
+)
 from kusamushiri.i18n import LANGUAGE_NAMES, get_language, tr, translate
 from kusamushiri.last_posts import FetchLastPostsRequest, LastPostEntry, LastPostResult, LastPostStore
 from kusamushiri.logger import logger
@@ -143,8 +155,11 @@ QScrollBar:vertical { background: #191f29; width: 8px; margin: 0; }
 QScrollBar::handle:vertical { background: #435065; border-radius: 4px; min-height: 32px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QSplitter::handle { background: #303a49; height: 3px; }
 """
+
+
+class _ArchiveLoadCancelledError(Exception):
+    """Raised on the archive loader thread when a newer load or stop invalidates it."""
 
 
 def remove_successful_rows(table: QTableWidget, results: list[PostActionResult]) -> None:
@@ -156,9 +171,7 @@ def remove_successful_rows(table: QTableWidget, results: list[PostActionResult])
     if not succeeded:
         return
 
-    updates_enabled = table.updatesEnabled()
-    table.setUpdatesEnabled(False)
-    try:
+    with suspend_table_updates(table):
         for row_index in range(table.rowCount() - 1, -1, -1):
             item = table.item(row_index, 0)
             if item is None:
@@ -168,8 +181,6 @@ def remove_successful_rows(table: QTableWidget, results: list[PostActionResult])
                 continue
             if (target.url, target.kind) in succeeded:
                 table.removeRow(row_index)
-    finally:
-        table.setUpdatesEnabled(updates_enabled)
 
 
 class XDeleterWindow(QMainWindow):
@@ -184,12 +195,20 @@ class XDeleterWindow(QMainWindow):
     unfollow_requested = Signal(object)
     fetch_last_posts_requested = Signal(object)
     # Emitted from the archive loader thread; Qt queues them onto the GUI thread.
-    archive_progress = Signal(int, int)
-    archive_loaded = Signal(object)  # ArchiveSelection
-    archive_failed = Signal(str)
+    archive_progress = Signal(int, int, int)  # generation, done, total
+    archive_loaded = Signal(int, object)  # generation, ArchiveSelection
+    archive_failed = Signal(int, str)  # generation, message
+
+    action_wait_limit_mode_combo: QComboBox
+    action_ancillary_rate_limit_mode_combo: QComboBox
+    action_traffic_policy_combo: QComboBox
+    action_interval_jitter_input: QDoubleSpinBox
 
     def __init__(self) -> None:
         super().__init__()
+        self._archive_generation = 0
+        self._archive_loading = False
+        self._archive_cancel: threading.Event | None = None
         self._pending_archive_request: CollectRequest | None = None
         self.archive_progress.connect(self._on_archive_progress)
         self.archive_loaded.connect(self._on_archive_loaded)
@@ -368,63 +387,14 @@ class XDeleterWindow(QMainWindow):
             select_all_button=self.select_all_button,
             on_status_update=self.update_status,
             on_busy=self.set_busy,
+            on_selection_changed=self._schedule_selection_summary,
         )
 
     def _build_policy_group(self) -> QGroupBox:
-        additional_policy = QGroupBox(tr("待機・通信方式"))
-        policy_layout = QGridLayout(additional_policy)
-        policy_layout.setVerticalSpacing(4)
-        self.action_wait_limit_mode_combo = QComboBox()
-        for value in ('per-wait', 'total'):
-            self.action_wait_limit_mode_combo.addItem(value, userData=value)
-        self.action_ancillary_rate_limit_mode_combo = QComboBox()
-        for value in ('global', 'isolate-known'):
-            self.action_ancillary_rate_limit_mode_combo.addItem(value, userData=value)
-        self.action_traffic_policy_combo = QComboBox()
-        for value in ('off', 'report', 'enforce'):
-            self.action_traffic_policy_combo.addItem(value, userData=value)
-        for combo in (self.action_traffic_policy_combo, self.action_ancillary_rate_limit_mode_combo):
-            combo.setToolTip(tr("ブラウザ起動前に設定します。変更するにはブラウザを停止してください。"))
-        self.action_interval_jitter_input = QDoubleSpinBox()
-        self.action_interval_jitter_input.setRange(0.0, 86400.0)
-        policy_layout.addWidget(QLabel(tr("待機上限の方式")), 0, 0)
-        policy_layout.addWidget(self.action_wait_limit_mode_combo, 0, 1)
-        policy_layout.addWidget(QLabel(tr("補助通信の制限方式")), 1, 0)
-        policy_layout.addWidget(self.action_ancillary_rate_limit_mode_combo, 1, 1)
-        policy_layout.addWidget(QLabel(tr("通信ポリシー")), 2, 0)
-        policy_layout.addWidget(self.action_traffic_policy_combo, 2, 1)
-        policy_layout.addWidget(QLabel(tr("ランダム追加待機（秒）")), 3, 0)
-        policy_layout.addWidget(self.action_interval_jitter_input, 3, 1)
-        return additional_policy
+        return build_policy_group(self)
 
     def _build_ops_dialog(self) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(tr("運用設定"))
-        dialog.setModal(False)
-        dialog.setMinimumWidth(580)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(self.retry_settings_widget)
-        layout.addWidget(self._build_policy_group())
-        profile_group = QGroupBox(tr("プロファイル管理"))
-        profile_layout = QHBoxLayout(profile_group)
-        profile_layout.addWidget(self.add_profile_button)
-        profile_layout.addWidget(self.rename_profile_button)
-        profile_layout.addWidget(self.delete_profile_button)
-        layout.addWidget(profile_group)
-        following = QGroupBox(tr("フォローの整理"))
-        following_layout = QVBoxLayout(following)
-        following_layout.addWidget(self.manage_following_button)
-        following_layout.addWidget(self.export_following_button)
-        layout.addWidget(following)
-        advanced = QGroupBox(tr("診断・運用設定"))
-        advanced_fields = QVBoxLayout(advanced)
-        advanced_fields.addWidget(QLabel(tr("表示中の投稿URL")))
-        advanced_fields.addWidget(self.target_read_url_input)
-        advanced_fields.addWidget(self.menu_diagnostic_button)
-        advanced_fields.addWidget(self.current_post_action_button)
-        layout.addWidget(advanced)
-        layout.addStretch(1)
-        self.ops_dialog = dialog
+        self.ops_dialog = build_ops_dialog(self)
 
     def _show_ops_dialog(self) -> None:
         self.ops_dialog.show()
@@ -564,7 +534,6 @@ class XDeleterWindow(QMainWindow):
 
         self.older_than_days_input = QSpinBox()
         self.older_than_days_input.setRange(0, 36500)
-        self.older_than_days_input.setValue(30)
         self.older_than_days_input.setEnabled(False)
 
         self.collect_button = QPushButton(tr("ポストを収集＆プレビュー"))
@@ -931,7 +900,7 @@ class XDeleterWindow(QMainWindow):
     def set_busy(self, busy: bool) -> None:
         # A cancelled job still reports completion before the stop is acknowledged;
         # keep controls locked until on_browser_stopped so nothing queues behind it.
-        busy = busy or self._stop_pending
+        busy = busy or self._stop_pending or self._archive_loading
         self._busy = busy
         enabled = not busy
         self._shortcut_delete.setEnabled(enabled)
@@ -1021,20 +990,25 @@ class XDeleterWindow(QMainWindow):
         )
 
     def _on_post_selected(self) -> None:
-        rows = self.table.selectedItems()
-        if not rows:
+        selection_model = self.table.selectionModel()
+        if selection_model is None:
             self.preview_text.clear()
             return
-        selected_rows: set[int] = set()
-        for item in rows:
-            selected_rows.add(item.row())
+        selected_rows = sorted(index.row() for index in selection_model.selectedRows())
+        if not selected_rows:
+            self.preview_text.clear()
+            return
+        preview_limit = 20
         texts: list[str] = []
-        for row in sorted(selected_rows):
+        for row in selected_rows[:preview_limit]:
             text_item = self.table.item(row, 1)
             url_item = self.table.item(row, 2)
             if text_item:
                 texts.append(f"{text_item.text()}\n{url_item.text() if url_item else ''}")
-        self.preview_text.setText("\n---\n".join(texts) if texts else "")
+        remaining = len(selected_rows) - preview_limit
+        if remaining > 0:
+            texts.append(f"... +{remaining}")
+        self.preview_text.setPlainText("\n---\n".join(texts) if texts else "")
 
     def _update_filter_summary(self, request: CollectRequest | None = None) -> None:
         if request is None:
@@ -1063,6 +1037,8 @@ class XDeleterWindow(QMainWindow):
         self.filter_summary.show()
 
     def show_login_wait_dialog(self) -> None:
+        if self._stop_pending:
+            return
         self._browser_running = True
         self.set_busy(False)
         QMessageBox.information(
@@ -1073,6 +1049,9 @@ class XDeleterWindow(QMainWindow):
                 "X に手動でログインし、ホーム画面が表示されたら OK を押してください。"
             ),
         )
+        if self._stop_pending:
+            return
+        self.set_busy(True)
         self.check_login_requested.emit()
 
     def on_rate_limited(self, message: str) -> None:
@@ -1114,7 +1093,16 @@ class XDeleterWindow(QMainWindow):
         self.update_status(tr("ブラウザを起動しています..."))
         self.start_browser_requested.emit(account_name)
 
+    def _cancel_archive_load(self) -> None:
+        self._archive_generation += 1
+        self._archive_loading = False
+        self._pending_archive_request = None
+        if self._archive_cancel is not None:
+            self._archive_cancel.set()
+            self._archive_cancel = None
+
     def _stop_browser(self) -> None:
+        self._cancel_archive_load()
         self._stop_pending = True
         self.set_busy(True)
         self.update_status(tr("処理を中断してブラウザを停止しています..."))
@@ -1160,6 +1148,8 @@ class XDeleterWindow(QMainWindow):
         # 前のアカウント設定を保存
         if self._current_account:
             self._save_settings()
+
+        self._cancel_archive_load()
 
         # 新しいアカウント設定を読み込み
         self._current_account = normalized_account_name
@@ -1260,8 +1250,19 @@ class XDeleterWindow(QMainWindow):
     def _on_account_index_activated(self, index: int) -> None:
         self._change_current_account(self.account_combo.itemText(index), load_settings=True)
 
+    def _is_existing_account(self, account_name: str) -> bool:
+        folded = account_name.casefold()
+        existing = (
+            DEFAULT_ACCOUNT_NAME,
+            *self._settings_manager.list_accounts(),
+            *(self.account_combo.itemText(index) for index in range(self.account_combo.count())),
+        )
+        return any(name.casefold() == folded for name in existing)
+
     def _commit_typed_account(self, load_settings: bool = False) -> str:
-        return self._change_current_account(self.account_combo.currentText(), load_settings=load_settings)
+        resolved = self._settings_manager.resolve_account_name(self.account_combo.currentText())
+        should_load = load_settings or (resolved != self._current_account and self._is_existing_account(resolved))
+        return self._change_current_account(resolved, load_settings=should_load)
 
     def _set_combo_current_data(self, combo: QComboBox, value: str) -> None:
         index = combo.findData(value)
@@ -1286,76 +1287,9 @@ class XDeleterWindow(QMainWindow):
             raise RecipeError(tr("設定を読み込む前にブラウザと処理を停止してください。"))
         account = self._settings_manager.resolve_account_name(recipe.profile or self._current_account)
         base = self._settings_manager.load_account_settings(account)
-        options = recipe.collect
-        request = options.to_request(options.user or "recipe_validation")
-        request.validate()
-        policy = recipe.delete.retry_policy if recipe.delete is not None else RetryPolicy()
-        settings = replace(
-            base,
-            username=options.user or "",
-            search_mode=request.search_mode,
-            max_posts=options.max_posts,
-            media_filter=options.media,
-            post_kind_filter=options.kind,
-            reply_only=options.replies_only,
-            min_likes=options.min_likes,
-            min_replies=options.min_replies,
-            since_date=request.since_date.isoformat() if request.since_date else "",
-            until_date=(options.until.isoformat() if options.until else "") if options.older_than_days is not None else (request.until_date.isoformat() if request.until_date else ""),
-            since_date_enabled=request.since_date is not None,
-            until_date_enabled=(options.until is not None) if options.older_than_days is not None else (request.until_date is not None),
-            older_than_enabled=options.older_than_days is not None,
-            older_than_days=options.older_than_days or 0,
-            include_keywords=", ".join(options.include),
-            exclude_keywords=", ".join(options.exclude),
-            archive_oldest_first=options.oldest_first,
-            archive_path=str(recipe.archive_path) if recipe.archive_path is not None else "",
-            output_dir=str(recipe.output_path),
-            action_enabled=recipe.delete is not None,
-            action_interval_seconds=recipe.delete.interval if recipe.delete is not None else DEFAULT_ACTION_INTERVAL_SECONDS,
-            action_max_retries=policy.max_retries,
-            action_retry_delay_seconds=policy.initial_delay_seconds,
-            action_retry_max_delay_seconds=policy.max_delay_seconds,
-            action_retry_max_wait_seconds=policy.max_wait_seconds,
-            action_batch_size=policy.batch_size,
-            action_batch_pause_seconds=policy.batch_pause_seconds,
-            action_max_cooldowns=policy.max_cooldowns,
-            action_cooldown_delay_seconds=policy.cooldown_delay_seconds,
-            action_rate_limit_interval_seconds=policy.rate_limit_interval_seconds,
-            action_wait_limit_mode=policy.wait_limit_mode,
-            action_ancillary_rate_limit_mode=policy.ancillary_rate_limit_mode,
-            action_traffic_policy=policy.traffic_policy,
-            action_interval_jitter_seconds=policy.interval_jitter_seconds,
-        )
+        settings, request = recipe_to_account_settings(recipe, base)
         # Validate representability before changing either the active profile or its controls.
-        for text, keywords in ((settings.include_keywords, options.include), (settings.exclude_keywords, options.exclude)):
-            if parse_keywords(text) != keywords:
-                raise RecipeError(tr("区切り文字を含むキーワードはGUIで読み込めません。TOMLを確認してください。"))
-        for value, field in ((request.since_date, self.since_date_input), (request.until_date, self.until_date_input)):
-            if value is not None and not field.minimumDate() <= QDate(value.year, value.month, value.day) <= field.maximumDate():
-                raise RecipeError(tr("日付がGUIの入力範囲外です。TOMLを確認してください。"))
-        numeric_fields = (
-            ("max_posts", self.max_posts_input), ("min_likes", self.min_likes_input),
-            ("min_replies", self.min_replies_input), ("action_interval_seconds", self.delete_interval_input),
-            ("action_max_retries", self.action_max_retries_input),
-            ("action_retry_delay_seconds", self.action_retry_delay_seconds_input),
-            ("action_retry_max_delay_seconds", self.action_retry_max_delay_seconds_input),
-            ("action_retry_max_wait_seconds", self.action_retry_max_wait_seconds_input),
-            ("action_batch_size", self.action_batch_size_input),
-            ("action_batch_pause_seconds", self.action_batch_pause_seconds_input),
-            ("action_max_cooldowns", self.action_max_cooldowns_input),
-            ("action_cooldown_delay_seconds", self.action_cooldown_delay_seconds_input),
-            ("action_rate_limit_interval_seconds", self.action_rate_limit_interval_seconds_input),
-            ("action_interval_jitter_seconds", self.action_interval_jitter_input),
-        )
-        for key, control in numeric_fields:
-            value = getattr(settings, key)
-            digits = 12 if isinstance(control, QDoubleSpinBox) else 0
-            if not control.minimum() <= value <= control.maximum() or round(value, digits) != value:
-                raise RecipeError(tr(
-                    "{key}={value} はGUIで正確に扱えません（{minimum}〜{maximum}、小数{digits}桁）。",
-                    key=key, value=value, minimum=control.minimum(), maximum=control.maximum(), digits=digits,
-                ))
+        validate_recipe_controls(self, settings, recipe, request)
         self._change_current_account(account, load_settings=False)
         self._apply_account_settings(settings)
         self._last_collect_request = None
@@ -1398,64 +1332,7 @@ class XDeleterWindow(QMainWindow):
         self._apply_account_settings(settings)
 
     def _apply_account_settings(self, settings: AccountSettings) -> None:
-        # Keep imported precision when profiles are saved and reloaded, without padding every value.
-        for value, control in (
-            (settings.action_interval_seconds, self.delete_interval_input),
-            (settings.action_retry_delay_seconds, self.action_retry_delay_seconds_input),
-            (settings.action_retry_max_delay_seconds, self.action_retry_max_delay_seconds_input),
-            (settings.action_retry_max_wait_seconds, self.action_retry_max_wait_seconds_input),
-            (settings.action_batch_pause_seconds, self.action_batch_pause_seconds_input),
-            (settings.action_cooldown_delay_seconds, self.action_cooldown_delay_seconds_input),
-            (settings.action_rate_limit_interval_seconds, self.action_rate_limit_interval_seconds_input),
-            (settings.action_interval_jitter_seconds, self.action_interval_jitter_input),
-        ):
-            digits = len(f"{value:.12f}".rstrip("0").split(".")[1])
-            control.setDecimals(max(1 if control is self.delete_interval_input else 2, digits))
-            control.setValue(value)
-        self.action_wait_limit_mode_combo.setCurrentText(settings.action_wait_limit_mode)
-        self.action_ancillary_rate_limit_mode_combo.setCurrentText(settings.action_ancillary_rate_limit_mode)
-        self.action_traffic_policy_combo.setCurrentText(settings.action_traffic_policy)
-        self.action_enabled_checkbox.setChecked(settings.action_enabled)
-        self.archive_path_input.setText(settings.archive_path)
-        self.output_dir_input.setText(settings.output_dir)
-        self.username_input.setText(settings.username)
-        self._set_combo_current_data(self.mode_combo, settings.search_mode)
-        self.max_posts_input.setValue(settings.max_posts)
-        self._set_combo_current_data(self.media_filter_combo, settings.media_filter)
-        self._set_combo_current_data(self.post_kind_combo, settings.post_kind_filter)
-        self.reply_only_checkbox.setChecked(settings.reply_only)
-        self.min_likes_input.setValue(settings.min_likes)
-        self.min_replies_input.setValue(settings.min_replies)
-        self.action_max_retries_input.setValue(settings.action_max_retries)
-        self.action_batch_size_input.setValue(settings.action_batch_size)
-        self.action_max_cooldowns_input.setValue(settings.action_max_cooldowns)
-        self.auto_save_interval_input.setValue(settings.auto_save_interval_seconds)
-        self.include_keywords_input.setText(settings.include_keywords)
-        self.exclude_keywords_input.setText(settings.exclude_keywords)
-        self.archive_oldest_first_checkbox.setChecked(settings.archive_oldest_first)
-
-        today = QDate.currentDate().toString(Qt.DateFormat.ISODate)
-        since_date = QDate.fromString(
-            settings.since_date or today,
-            Qt.DateFormat.ISODate,
-        )
-        until_date = QDate.fromString(
-            settings.until_date or today,
-            Qt.DateFormat.ISODate,
-        )
-        if since_date.isValid():
-            self.since_date_input.setDate(since_date)
-        if until_date.isValid():
-            self.until_date_input.setDate(until_date)
-
-        self.since_date_checkbox.setChecked(settings.since_date_enabled)
-        self.until_date_checkbox.setChecked(settings.until_date_enabled)
-        self.older_than_days_input.setValue(settings.older_than_days)
-        self.older_than_checkbox.setChecked(settings.older_than_enabled)
-        self._toggle_older_than(self.older_than_checkbox.isChecked())
-        self._toggle_since_date(self.since_date_checkbox.isChecked())
-        self._toggle_until_date(self.until_date_checkbox.isChecked())
-        self._update_details_summary()
+        apply_account_settings(self, settings)
 
     def _save_settings(self) -> None:
         """現在のアカウント設定を保存"""
@@ -1464,43 +1341,7 @@ class XDeleterWindow(QMainWindow):
 
         self._settings_manager.save_account_settings(
             self._current_account,
-            AccountSettings(
-                username=self.username_input.text().strip(),
-                search_mode=self.mode_combo.currentData(),
-                max_posts=self.max_posts_input.value(),
-                media_filter=self.media_filter_combo.currentData(),
-                post_kind_filter=self.post_kind_combo.currentData(),
-                reply_only=self.reply_only_checkbox.isChecked(),
-                min_likes=self.min_likes_input.value(),
-                min_replies=self.min_replies_input.value(),
-                action_wait_limit_mode=self.action_wait_limit_mode_combo.currentData(),
-                action_ancillary_rate_limit_mode=self.action_ancillary_rate_limit_mode_combo.currentData(),
-                action_traffic_policy=self.action_traffic_policy_combo.currentData(),
-                action_interval_jitter_seconds=self.action_interval_jitter_input.value(),
-                action_enabled=self.action_enabled_checkbox.isChecked(),
-                archive_path=self.archive_path_input.text().strip(),
-                output_dir=self.output_dir_input.text().strip(),
-                action_interval_seconds=self.delete_interval_input.value(),
-                action_max_retries=self.action_max_retries_input.value(),
-                action_retry_delay_seconds=self.action_retry_delay_seconds_input.value(),
-                action_retry_max_delay_seconds=self.action_retry_max_delay_seconds_input.value(),
-                action_retry_max_wait_seconds=self.action_retry_max_wait_seconds_input.value(),
-                action_batch_size=self.action_batch_size_input.value(),
-                action_batch_pause_seconds=self.action_batch_pause_seconds_input.value(),
-                action_max_cooldowns=self.action_max_cooldowns_input.value(),
-                action_cooldown_delay_seconds=self.action_cooldown_delay_seconds_input.value(),
-                action_rate_limit_interval_seconds=self.action_rate_limit_interval_seconds_input.value(),
-                auto_save_interval_seconds=self.auto_save_interval_input.value(),
-                since_date=self.since_date_input.date().toString(Qt.DateFormat.ISODate),
-                until_date=self.until_date_input.date().toString(Qt.DateFormat.ISODate),
-                since_date_enabled=self.since_date_checkbox.isChecked(),
-                until_date_enabled=self.until_date_checkbox.isChecked(),
-                older_than_days=self.older_than_days_input.value(),
-                older_than_enabled=self.older_than_checkbox.isChecked(),
-                include_keywords=self.include_keywords_input.text().strip(),
-                exclude_keywords=self.exclude_keywords_input.text().strip(),
-                archive_oldest_first=self.archive_oldest_first_checkbox.isChecked(),
-            ),
+            read_account_settings(self),
         )
 
     def _normalized_username_input(self) -> str:
@@ -1701,6 +1542,8 @@ class XDeleterWindow(QMainWindow):
             return
         logger.info("GUI: Import archive button clicked.")
         self._commit_typed_account(load_settings=False)
+        if self._busy:
+            return
         request = self._build_collect_request()
         if request is None:
             return
@@ -1712,6 +1555,11 @@ class XDeleterWindow(QMainWindow):
             )
         if not path_text:
             return
+        self._archive_generation += 1
+        generation = self._archive_generation
+        cancel_event = threading.Event()
+        self._archive_cancel = cancel_event
+        self._archive_loading = True
         self._pending_archive_request = request
         self._save_settings()
         self.set_busy(True)
@@ -1725,35 +1573,78 @@ class XDeleterWindow(QMainWindow):
                 request,
                 self._deleted_post_store().load(),
                 self.archive_oldest_first_checkbox.isChecked(),
+                generation,
+                cancel_event,
             ),
             name="archive-loader",
             daemon=True,
         ).start()
 
-    def _load_archive(
-        self, path_text: str, request: CollectRequest, deleted_ids: set[str], oldest_first: bool
-    ) -> None:
+    def _emit_archive_signal(self, signal: Any, *args: object) -> None:
         try:
+            signal.emit(*args)
+        except RuntimeError:
+            return
+
+    def _load_archive(
+        self,
+        path_text: str,
+        request: CollectRequest,
+        deleted_ids: set[str],
+        oldest_first: bool,
+        generation: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        if generation is None:
+            generation = self._archive_generation
+
+        def is_cancelled() -> bool:
+            return (cancel_event is not None and cancel_event.is_set()) or generation != self._archive_generation
+
+        def on_progress(done: int, total: int) -> None:
+            if is_cancelled():
+                raise _ArchiveLoadCancelledError
+            self._emit_archive_signal(self.archive_progress, generation, done, total)
+
+        try:
+            if is_cancelled():
+                return
             posts = load_archive_posts(
-                path_text, fallback_username=request.username, on_progress=self.archive_progress.emit
+                path_text, fallback_username=request.username, on_progress=on_progress
             )
+            if is_cancelled():
+                return
             selection = select_archive_posts(posts, request, deleted_ids, oldest_first=oldest_first)
+        except _ArchiveLoadCancelledError:
+            return
         except ArchiveError as error:
+            if is_cancelled():
+                return
             logger.warning("Archive import failed: %s", error)
-            self.archive_failed.emit(str(error))
+            self._emit_archive_signal(self.archive_failed, generation, str(error))
             return
         except Exception as error:
+            if is_cancelled():
+                return
             logger.exception("Archive import failed unexpectedly.")
-            self.archive_failed.emit(str(error) or type(error).__name__)
+            self._emit_archive_signal(self.archive_failed, generation, str(error) or type(error).__name__)
             return
-        self.archive_loaded.emit(selection)
+        if is_cancelled():
+            return
+        self._emit_archive_signal(self.archive_loaded, generation, selection)
 
-    def _on_archive_progress(self, done: int, total: int) -> None:
+    def _on_archive_progress(self, generation: int, done: int, total: int) -> None:
+        if generation != self._archive_generation:
+            return
         if total > 1:
             self.update_status(tr("アーカイブを読み込み中… ({done}/{total})", done=done, total=total))
             self.show_progress(done, total)
 
-    def _on_archive_failed(self, message: str) -> None:
+    def _on_archive_failed(self, generation: int, message: str) -> None:
+        if generation != self._archive_generation:
+            return
+        self._archive_loading = False
+        self._archive_cancel = None
         self._pending_archive_request = None
         self.hide_progress()
         self.set_busy(False)
@@ -1761,7 +1652,11 @@ class XDeleterWindow(QMainWindow):
             self, tr("読み込みエラー"), tr("アーカイブを読み込めませんでした: {error}", error=message)
         )
 
-    def _on_archive_loaded(self, selection: ArchiveSelection) -> None:
+    def _on_archive_loaded(self, generation: int, selection: ArchiveSelection) -> None:
+        if generation != self._archive_generation:
+            return
+        self._archive_loading = False
+        self._archive_cancel = None
         self._last_collect_request = self._pending_archive_request
         self._pending_archive_request = None
         self.display_posts(selection.posts)
@@ -2084,10 +1979,17 @@ class XDeleterWindow(QMainWindow):
         }
         summary = " / ".join(text for kind, text in operations.items() if counts[kind])
 
+        expected_viewer = self._last_logged_in_username if len(targets) == 1 and targets[0].kind == "post" else None
         result = QMessageBox.question(
             self,
             tr("確認"),
-            (tr("表示中の同じ一投稿とアカウントを操作前に再照合します。再表示・自動再試行はしません。\n") + targets[0].url + "\n" if len(targets) == 1 and targets[0].kind == "post" else "") + tr(
+            (
+                tr("表示中の同じ一投稿とアカウントを操作前に再照合します。再表示・自動再試行はしません。\n")
+                + targets[0].url
+                + "\n"
+                if current_target is not None and expected_viewer is not None
+                else ""
+            ) + tr(
                 "選択された {count} 件の項目に対して、{summary} を実行しますか？\n（この操作は元に戻せません）",
                 count=len(targets),
                 summary=summary,
@@ -2103,7 +2005,7 @@ class XDeleterWindow(QMainWindow):
             targets=targets,
             interval_seconds=self.delete_interval_input.value(),
             retry_policy=self._action_retry_policy(),
-            expected_viewer=self._last_logged_in_username if len(targets) == 1 and targets[0].kind == "post" else None,
+            expected_viewer=expected_viewer,
             # Only the target-URL field acts on the page already open; checked rows navigate first.
             current_view_only=current_target is not None,
         )
@@ -2132,18 +2034,20 @@ class XDeleterWindow(QMainWindow):
         success_count = sum(1 for result in results if result.success)
         save_error = self._record_deleted_posts(results)
         remove_successful_rows(self.table, results)
+        self._schedule_selection_summary()
         if self.table.rowCount() == 0 and success_count > 0:
             self._set_empty_copy(
                 tr("選択した項目をすべて処理しました"),
                 tr("続けて整理する場合は、条件を指定してもう一度収集してください。"),
             )
-        stopped = self._job_stopped()
+        failures = [result for result in results if not result.success]
+        incomplete = len(results) < requested and not failures
+        stopped = self._job_stopped() or incomplete
         self.set_busy(False)
         if save_error:
             QMessageBox.warning(
                 self, tr("エラー"), tr("削除済みポストの記録を保存できませんでした: {message}", message=save_error)
             )
-        failures = [result for result in results if not result.success]
         if self._show_job_result(
             tr("削除/解除処理を中止") if stopped else tr("削除/解除処理完了"),
             success_count, requested, results, stopped=stopped,
@@ -2240,6 +2144,7 @@ class XDeleterWindow(QMainWindow):
             QMessageBox.StandardButton.No,
         )
         if result == QMessageBox.StandardButton.Yes:
+            self._cancel_archive_load()
             self._save_settings()
             event.accept()
         else:

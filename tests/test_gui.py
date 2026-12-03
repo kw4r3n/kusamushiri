@@ -1779,3 +1779,259 @@ def test_recipe_output_folder_is_used_for_manual_save(window, tmp_path, monkeypa
     window._handle_export_posts()
     assert defaults[0].parent == tmp_path / "exports"
     assert not (tmp_path / "exports").exists()
+
+
+def test_archive_loader_cancellation_stale_results_and_busy_lock(window, qtbot, monkeypatch, tmp_path) -> None:
+    import threading
+
+    from kusamushiri.archive import ArchiveSelection
+
+    _write_archive(tmp_path)
+    window.username_input.setText("alice")
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_load(path_text, *, fallback_username=None, on_progress=None):
+        del path_text, fallback_username
+        started.set()
+        assert release.wait(3)
+        if on_progress is not None:
+            on_progress(1, 2)
+        return [_sample(id="99", url="https://x.com/alice/status/99")]
+
+    monkeypatch.setattr("kusamushiri.gui.load_archive_posts", slow_load)
+    monkeypatch.setattr(
+        "kusamushiri.gui.QFileDialog.getOpenFileName",
+        lambda *args: (str(tmp_path / "data" / "tweets.js"), ""),
+    )
+    warnings: list[object] = []
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.warning", lambda *args: warnings.append(args))
+
+    window.import_archive_button.click()
+    assert started.wait(3)
+    assert window._archive_loading is True
+    assert window._busy is True
+    cancel_event = window._archive_cancel
+    assert cancel_event is not None
+
+    # An unrelated on_browser_stopped must NOT unlock controls while archive is loading.
+    window.on_browser_stopped()
+    assert window._busy is True
+    assert not window.import_archive_button.isEnabled()
+
+    # Stop Browser bumps generation, sets cancel event, and clears _archive_loading.
+    old_gen = window._archive_generation
+    window._stop_browser()
+    assert window._archive_generation > old_gen
+    assert cancel_event.is_set()
+    assert window._archive_loading is False
+    release.set()
+
+    # Even if stale signals arrive from an older generation, they are ignored.
+    stale_selection = ArchiveSelection(posts=[_sample(id="88", url="https://x.com/alice/status/88")], total=1, skipped_reposts=0)
+    window._on_archive_progress(old_gen, 1, 2)
+    window._on_archive_loaded(old_gen, stale_selection)
+    window._on_archive_failed(old_gen, "stale error")
+    assert window.table.rowCount() == 0
+    assert warnings == []
+    assert window._busy is True  # Still waiting for on_browser_stopped.
+    window.on_browser_stopped()
+    assert window._busy is False
+
+
+def test_archive_import_aborts_if_account_switch_triggers_stop_and_close_cancels_loader(
+    window, monkeypatch, tmp_path
+) -> None:
+    import threading
+
+    from PySide6.QtGui import QCloseEvent
+
+    window._browser_running = True
+    window.account_combo.setCurrentText("other_profile")
+    picker_called = []
+    monkeypatch.setattr(
+        "kusamushiri.gui.QFileDialog.getOpenFileName",
+        lambda *args: (picker_called.append(True), ("", ""))[1],
+    )
+    window._handle_import_archive()
+    assert window._stop_pending is True
+    assert picker_called == []
+
+    # closeEvent (Yes) cancels an active archive loader, and destroyed signal emits swallow RuntimeError.
+    window.on_browser_stopped()
+    cancel_event = threading.Event()
+    window._archive_cancel = cancel_event
+    window._archive_loading = True
+    prev_gen = window._archive_generation
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.question", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+    event = QCloseEvent()
+    window.closeEvent(event)
+    assert event.isAccepted()
+    assert cancel_event.is_set()
+    assert window._archive_generation > prev_gen
+
+    class DestroyedSignal:
+        def emit(self, *_args):
+            raise RuntimeError("Signal source has been deleted")
+
+    window._emit_archive_signal(DestroyedSignal(), 1, "boom")
+
+
+def test_commit_typed_account_loads_existing_profile_and_preserves_new_profile(window, monkeypatch) -> None:
+    from kusamushiri.settings import AccountSettings
+
+    window._settings_manager.save_account_settings(
+        "work",
+        AccountSettings(username="work_user", max_posts=99),
+    )
+    monkeypatch.setattr(window._settings_manager, "list_accounts", lambda: ["work"])
+
+    window.username_input.setText("default_user")
+    window.max_posts_input.setValue(12)
+
+    # Typing an existing profile name (even with different case) loads its settings instead of clobbering it.
+    window.account_combo.setCurrentText("WORK")
+    assert window._commit_typed_account() == "work"
+    assert window._current_account == "work"
+    assert window.username_input.text() == "work_user"
+    assert window.max_posts_input.value() == 99
+
+    window._save_settings()
+    assert window._settings_manager.load_account_settings("default").username == "default_user"
+    assert window._settings_manager.load_account_settings("work").username == "work_user"
+    assert window._settings_manager.load_account_settings("work").max_posts == 99
+
+    # Typing a brand-new profile name keeps current inputs.
+    window.account_combo.setCurrentText("brand_new_profile")
+    assert window._commit_typed_account() == "brand_new_profile"
+    assert window._current_account == "brand_new_profile"
+    assert window.username_input.text() == "work_user"
+    assert window.max_posts_input.value() == 99
+
+
+def test_table_toggle_all_sort_indicator_reset_local_date_and_preview_cap(window, qtbot, monkeypatch) -> None:
+    from datetime import date as dt_date
+
+    posts = [
+        _sample(id="1", url="https://x.com/user/status/1", text="first", date="2026-01-01T10:00:00Z", likes=10),
+        _sample(id="2", url="https://x.com/user/status/2", text="second", date="2026-01-03T10:00:00Z", likes=30),
+        _sample(id="3", url="https://x.com/user/status/3", text="third", date="2026-01-02T10:00:00Z", likes=20),
+    ]
+    window.display_posts(posts)
+    window.table.sortByColumn(5, Qt.SortOrder.DescendingOrder)
+    assert window.table.horizontalHeader().sortIndicatorSection() == 5
+    assert [window.table.item(r, 1).text() for r in range(3)] == ["second", "third", "first"]
+
+    # toggle_all keeps sorting enabled and produces the exact expected checked targets.
+    assert window.table.isSortingEnabled() is True
+    window._handle_toggle_all()
+    assert window.table.isSortingEnabled() is True
+    assert window._selected_targets() == []
+    qtbot.waitUntil(lambda: window.selection_count.text() == "全 3 件 / 処理対象 0 件")
+    window._handle_toggle_all()
+    assert window.table.isSortingEnabled() is True
+    assert len(window._selected_targets()) == 3
+    qtbot.waitUntil(lambda: window.selection_count.text() == "全 3 件 / 処理対象 3 件")
+
+    # Date column sorts chronologically via SortKeyItem and formats using parse_post_date.
+    window.table.sortItems(3, Qt.SortOrder.AscendingOrder)
+    assert [window.table.item(r, 1).text() for r in range(3)] == ["first", "third", "second"]
+
+    # Reloading resets the header sort indicator so new order is preserved (e.g. oldest-first archive).
+    window.display_posts(posts)
+    assert window.table.horizontalHeader().sortIndicatorSection() == -1
+    assert [window.table.item(r, 1).text() for r in range(3)] == ["first", "second", "third"]
+
+    # Verify local date formatting comes from parsing.parse_post_date.
+    monkeypatch.setattr("kusamushiri.gui_table.parse_post_date", lambda _raw: dt_date(2026, 1, 2))
+    window.display_posts([_sample(date="2026-01-01T20:00:00Z")])
+    assert window.table.item(0, 3).text() == "2026-01-02"
+
+    # Preview caps at 20 rows and uses plain text (never parses HTML).
+    many = [
+        _sample(
+            id=str(i),
+            url=f"https://x.com/user/status/{i}",
+            text="<b>raw html</b>" if i == 0 else f"post {i}",
+        )
+        for i in range(25)
+    ]
+    window.display_posts(many)
+    window.table.selectAll()
+    preview = window.preview_text.toPlainText()
+    assert "<b>raw html</b>" in preview
+    assert "post 19" in preview
+    assert "post 20" not in preview
+    assert preview.endswith("... +5")
+
+
+def test_apply_recipe_rejects_older_than_days_above_maximum(window, tmp_path) -> None:
+    from kusamushiri.recipe import CollectOptions, Recipe, RecipeError
+
+    recipe = Recipe(
+        path=tmp_path / "recipe.toml",
+        collect=CollectOptions(user="tester", older_than_days=40000),
+    )
+    window.older_than_days_input.setValue(10)
+    with pytest.raises(RecipeError, match="older_than_days"):
+        window._apply_recipe(recipe)
+    assert window.older_than_days_input.value() == 10
+
+
+def test_show_login_wait_dialog_respects_stop_pending_and_sets_busy(window, monkeypatch) -> None:
+    checks: list[bool] = []
+    infos: list[str] = []
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda _p, title, _t: infos.append(title))
+    window.check_login_requested.connect(lambda: checks.append(window._busy))
+
+    window._stop_pending = True
+    window.show_login_wait_dialog()
+    assert infos == []
+    assert checks == []
+
+    window._stop_pending = False
+    window.show_login_wait_dialog()
+    assert len(infos) == 1
+    assert checks == [True]
+
+
+def test_on_delete_done_incomplete_without_failures_does_not_show_done_dialog(window, monkeypatch) -> None:
+    infos: list[str] = []
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda _p, title, _t: infos.append(title))
+    window.display_posts([_sample(id=str(i), url=f"https://x.com/user/status/{i}") for i in range(3)])
+    window._requested_action_count = 3
+
+    window.on_delete_done([
+        PostActionResult(
+            target=PostActionTarget(url="https://x.com/user/status/0", kind="post"),
+            action_label="ポスト削除",
+            success=True,
+            error_message=None,
+        )
+    ])
+
+    assert infos == []
+    assert window.status_label.text() == "削除/解除処理を中止: 1 / 3 件成功（2 件未処理）"
+
+
+def test_single_delete_confirmation_claims_current_view_only_for_current_target(window, monkeypatch) -> None:
+    prompts: list[str] = []
+
+    def capture_question(_parent, _title, text, *_args):
+        prompts.append(text)
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.question", capture_question)
+    window._browser_running = True
+    window.on_login_checked(True, "user")
+    window.display_posts([_sample(url="https://x.com/user/status/42")])
+
+    window._handle_delete()
+    assert len(prompts) == 1
+    assert "表示中の同じ一投稿" not in prompts[0]
+
+    window.target_read_url_input.setText("https://x.com/user/status/42")
+    window._handle_current_post_delete()
+    assert len(prompts) == 2
+    assert "表示中の同じ一投稿" in prompts[1]
+    assert "https://x.com/user/status/42" in prompts[1]

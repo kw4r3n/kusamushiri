@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from kusamushiri.follows import DEFAULT_UNFOLLOW_INTERVAL_SECONDS, FollowRecord, UnfollowResult, write_follow_list
-from kusamushiri.gui_table import save_selected_with_dialog
+from kusamushiri.gui_table import SORT_KEY_ROLE, SortKeyItem, save_selected_with_dialog, suspend_table_updates
 from kusamushiri.i18n import tr
 from kusamushiri.last_posts import LastPostEntry, LastPostResult, apply_last_post_entries
 from kusamushiri.models import PostActionResult
@@ -33,13 +33,6 @@ DISPLAY_NAME_COLUMN = 2
 FOLLOWS_YOU_COLUMN = 3
 LAST_POST_COLUMN = 4
 CHECKED_AT_COLUMN = 5
-# Date cells sort by their UTC ISO timestamp, not by the displayed local text.
-SORT_KEY_ROLE = Qt.ItemDataRole.UserRole + 1
-
-
-class SortKeyItem(QTableWidgetItem):
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        return str(self.data(SORT_KEY_ROLE) or "") < str(other.data(SORT_KEY_ROLE) or "")
 
 
 def format_last_post(record: FollowRecord) -> str:
@@ -157,29 +150,28 @@ class FollowListDialog(QDialog):
 
     def set_records(self, username: str, records: list[FollowRecord], limit_reached: bool) -> None:
         self.source_username = username
-        self.table.blockSignals(True)
         self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-        for row, record in enumerate(records):
-            self.table.insertRow(row)
-            check_item = QTableWidgetItem()
-            check_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
-            )
-            # Unfollowing cannot be undone, so nothing starts checked.
-            check_item.setCheckState(Qt.CheckState.Unchecked)
-            check_item.setData(Qt.ItemDataRole.UserRole, record)
-            self.table.setItem(row, 0, check_item)
-            name_item = QTableWidgetItem(f"@{record.username}")
-            name_item.setToolTip(record.profile_url)
-            self.table.setItem(row, USERNAME_COLUMN, name_item)
-            self.table.setItem(row, DISPLAY_NAME_COLUMN, QTableWidgetItem(record.display_name))
-            self.table.setItem(row, FOLLOWS_YOU_COLUMN, QTableWidgetItem(tr("はい") if record.follows_you else ""))
-            self.table.setItem(row, LAST_POST_COLUMN, SortKeyItem())
-            self.table.setItem(row, CHECKED_AT_COLUMN, SortKeyItem())
-            self._show_last_post(row, record)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        with suspend_table_updates(self.table):
+            self.table.setRowCount(len(records))
+            for row, record in enumerate(records):
+                check_item = QTableWidgetItem()
+                check_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                # Unfollowing cannot be undone, so nothing starts checked.
+                check_item.setCheckState(Qt.CheckState.Unchecked)
+                check_item.setData(Qt.ItemDataRole.UserRole, record)
+                self.table.setItem(row, 0, check_item)
+                name_item = QTableWidgetItem(f"@{record.username}")
+                name_item.setToolTip(record.profile_url)
+                self.table.setItem(row, USERNAME_COLUMN, name_item)
+                self.table.setItem(row, DISPLAY_NAME_COLUMN, QTableWidgetItem(record.display_name))
+                self.table.setItem(row, FOLLOWS_YOU_COLUMN, QTableWidgetItem(tr("はい") if record.follows_you else ""))
+                self.table.setItem(row, LAST_POST_COLUMN, SortKeyItem())
+                self.table.setItem(row, CHECKED_AT_COLUMN, SortKeyItem())
+                self._show_last_post(row, record)
         self.table.setSortingEnabled(True)
-        self.table.blockSignals(False)
         self.table.resizeColumnToContents(0)
         self.table.resizeColumnToContents(USERNAME_COLUMN)
         self.table.resizeColumnToContents(FOLLOWS_YOU_COLUMN)
@@ -217,10 +209,7 @@ class FollowListDialog(QDialog):
     def apply_last_posts(self, entries: Mapping[str, LastPostEntry]) -> None:
         """Show stored last-post results on the matching rows."""
         # Editing cells of a sorted table would move rows during the loop.
-        sorting = self.table.isSortingEnabled()
-        self.table.setSortingEnabled(False)
-        self.table.blockSignals(True)
-        try:
+        with suspend_table_updates(self.table):
             for row in range(self.table.rowCount()):
                 record = self._record(row)
                 item = self.table.item(row, 0)
@@ -229,21 +218,17 @@ class FollowListDialog(QDialog):
                 updated = apply_last_post_entries([record], entries)[0]
                 item.setData(Qt.ItemDataRole.UserRole, updated)
                 self._show_last_post(row, updated)
-        finally:
-            self.table.blockSignals(False)
-            self.table.setSortingEnabled(sorting)
 
     def _apply_mutual_filter(self, *_args: object) -> None:
         hide = self.hide_mutual_checkbox.isChecked()
-        self.table.blockSignals(True)
-        for row in range(self.table.rowCount()):
-            record = self._record(row)
-            hidden = hide and record is not None and record.follows_you
-            self.table.setRowHidden(row, hidden)
-            item = self.table.item(row, 0)
-            if hidden and item is not None:
-                item.setCheckState(Qt.CheckState.Unchecked)
-        self.table.blockSignals(False)
+        with suspend_table_updates(self.table):
+            for row in range(self.table.rowCount()):
+                record = self._record(row)
+                hidden = hide and record is not None and record.follows_you
+                self.table.setRowHidden(row, hidden)
+                item = self.table.item(row, 0)
+                if hidden and item is not None:
+                    item.setCheckState(Qt.CheckState.Unchecked)
         self._update_selection_label()
 
     def _visible_rows(self) -> list[int]:
@@ -262,26 +247,21 @@ class FollowListDialog(QDialog):
         rows = self._visible_rows()
         all_checked = bool(rows) and len(self.selected_records()) == len(rows)
         state = Qt.CheckState.Unchecked if all_checked else Qt.CheckState.Checked
-        self.table.blockSignals(True)
-        for row in rows:
-            item = self.table.item(row, 0)
-            if item is not None:
-                item.setCheckState(state)
-        self.table.blockSignals(False)
+        with suspend_table_updates(self.table):
+            for row in rows:
+                item = self.table.item(row, 0)
+                if item is not None:
+                    item.setCheckState(state)
         self._update_selection_label()
 
     def remove_usernames(self, usernames: set[str]) -> None:
         folded = {username.casefold() for username in usernames}
         # One repaint for the whole batch instead of one per removed row.
-        updates_enabled = self.table.updatesEnabled()
-        self.table.setUpdatesEnabled(False)
-        try:
+        with suspend_table_updates(self.table):
             for row in range(self.table.rowCount() - 1, -1, -1):
                 record = self._record(row)
                 if record is not None and record.username.casefold() in folded:
                     self.table.removeRow(row)
-        finally:
-            self.table.setUpdatesEnabled(updates_enabled)
         self._update_selection_label()
 
     def _update_selection_label(self, *_args: object) -> None:

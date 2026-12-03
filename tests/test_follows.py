@@ -176,3 +176,48 @@ def test_collect_following_stops_when_cancelled(following_page: tuple[Page, list
     result = collect_following(page, "target", cancel_event)
 
     assert result.records == []
+
+
+def test_follow_dialog_bulk_ops_restore_sorting_and_reset_sort_indicator(qtbot) -> None:
+    from PySide6.QtCore import Qt
+
+    from kusamushiri.gui_follows import USERNAME_COLUMN, FollowListDialog
+
+    dialog = FollowListDialog()
+    qtbot.addWidget(dialog)
+    records = [
+        FollowRecord("charlie", "Charlie", "https://x.com/charlie", False),
+        FollowRecord("alice", "Alice", "https://x.com/alice", True),
+        FollowRecord("bob", "Bob", "https://x.com/bob", False),
+    ]
+    dialog.set_records("owner", records, False)
+    assert dialog.table.horizontalHeader().sortIndicatorSection() == -1
+    assert dialog.table.isSortingEnabled() is True
+
+    dialog.table.sortByColumn(USERNAME_COLUMN, Qt.SortOrder.DescendingOrder)
+    assert dialog.table.horizontalHeader().sortIndicatorSection() == USERNAME_COLUMN
+
+    # toggle_all checks visible (non-mutual) rows and restores sorting enabled.
+    dialog.toggle_all()
+    assert dialog.table.isSortingEnabled() is True
+    assert {r.username for r in dialog.selected_records()} == {"bob", "charlie"}
+
+    # Unhiding mutuals and re-hiding restores sorting and unchecks hidden mutuals.
+    dialog.hide_mutual_checkbox.setChecked(False)
+    assert dialog.table.isSortingEnabled() is True
+    dialog.toggle_all()
+    assert {r.username for r in dialog.selected_records()} == {"alice", "bob", "charlie"}
+    dialog.hide_mutual_checkbox.setChecked(True)
+    assert dialog.table.isSortingEnabled() is True
+    assert {r.username for r in dialog.selected_records()} == {"bob", "charlie"}
+
+    # remove_usernames removes matched rows, restores sorting, and updates selection label.
+    dialog.remove_usernames({"BOB"})
+    assert dialog.table.isSortingEnabled() is True
+    assert {r.username for r in dialog.selected_records()} == {"charlie"}
+    assert dialog.selection_label.text() == "1 件 / 1 件選択"
+
+    # Reloading resets the sort indicator so new order is preserved.
+    dialog.set_records("owner", records, False)
+    assert dialog.table.horizontalHeader().sortIndicatorSection() == -1
+    assert [dialog.table.item(r, USERNAME_COLUMN).text() for r in range(3)] == ["@charlie", "@alice", "@bob"]
