@@ -666,3 +666,307 @@ def test_worker_prepares_recipe_policy_before_starting_browser(qtbot):
         assert core.account_name == "recipe-profile"
     finally:
         worker.shutdown()
+
+
+def test_failed_delete_batch_does_not_poison_subsequent_guarded_delete_or_menu_diagnostic(qtbot) -> None:
+    from contextlib import contextmanager
+
+    from kusamushiri.menu_diagnostic import MenuDiagnosticResult
+    from kusamushiri.models import RetryPolicy
+    from kusamushiri.target_read_probe import TargetReadRequest
+
+    target_1 = PostActionTarget(url="https://x.com/tester/status/1", kind="post")
+    target_stale = PostActionTarget(url="https://x.com/tester/status/99", kind="post")
+
+    class GuardedFakeCore(FakeCore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_first = True
+
+        @contextmanager
+        def verified_single_post_scope(self, target, expected_viewer, *, current_view_only, worker_thread_id=None, is_current=lambda: True):
+            del target, expected_viewer, current_view_only, worker_thread_id
+            if not is_current() or self.is_cancel_requested():
+                raise RuntimeError("cancelled_or_stale")
+            yield
+
+        def diagnose_post_menu(self, request, *, worker_thread_id=None, is_current=lambda: True):
+            del request, worker_thread_id
+            if not is_current() or self.is_cancel_requested():
+                return MenuDiagnosticResult("cancelled_or_stale")
+            return MenuDiagnosticResult("control_unmatched", "menu", True)
+
+        def execute_post_action(self, target: PostActionTarget) -> PostActionResult:
+            self.executed_targets.append(target)
+            if self.fail_first:
+                self.fail_first = False
+                worker.enqueue_delete_posts(ExecuteActionsRequest(targets=[target_stale], interval_seconds=0))
+                return PostActionResult(target=target, action_label="ポスト削除", success=False, error_message="temporary")
+            return PostActionResult(target=target, action_label="ポスト削除", success=True, error_message=None)
+
+    core = GuardedFakeCore()
+    worker = XDeleterWorker(core=core)
+    completed: list[list[PostActionResult]] = []
+    diagnosed: list[MenuDiagnosticResult] = []
+    errors: list[str] = []
+    worker.events.delete_completed.connect(completed.append)
+    worker.events.menu_diagnosed.connect(diagnosed.append)
+    worker.events.error_occurred.connect(errors.append)
+    no_retry = RetryPolicy(max_retries=0, max_cooldowns=0)
+    try:
+        # 1. Failed batch invalidates the stale command queued during the batch.
+        worker.enqueue_delete_posts(ExecuteActionsRequest(targets=[target_1], interval_seconds=0, retry_policy=no_retry))
+        wait_until(qtbot, lambda: len(completed) == 1 and worker._commands.empty())
+        assert core.executed_targets == [target_1]
+        assert core.cancel_requested
+
+        # 2. Fresh 1-post guarded retry queued AFTER the failed batch runs and succeeds.
+        worker.enqueue_delete_posts(
+            ExecuteActionsRequest(targets=[target_1], interval_seconds=0, retry_policy=no_retry, expected_viewer="tester")
+        )
+        wait_until(qtbot, lambda: len(completed) == 2)
+        assert completed[1][0].success is True
+        assert errors == []
+
+        # 3. After another failed batch, a fresh menu diagnostic also runs.
+        core.fail_first = True
+        worker.enqueue_delete_posts(ExecuteActionsRequest(targets=[target_1], interval_seconds=0, retry_policy=no_retry))
+        wait_until(qtbot, lambda: len(completed) == 3 and worker._commands.empty())
+        assert core.cancel_requested
+
+        worker.enqueue_menu_diagnostic(TargetReadRequest(url=target_1.url, expected_viewer="tester"))
+        wait_until(qtbot, lambda: len(diagnosed) == 1)
+        assert diagnosed[0].reason == "control_unmatched"
+        assert errors == []
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("hold_kind", ["rate_limit", "action_control_failed", "network_resume_at", "stop_pending"])
+def test_real_holds_keep_cancel_sticky_for_guarded_delete_and_menu_diagnostic(qtbot, hold_kind: str) -> None:
+    import time
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from kusamushiri.menu_diagnostic import MenuDiagnosticResult
+    from kusamushiri.target_read_probe import TargetReadRequest
+
+    target = PostActionTarget(url="https://x.com/tester/status/1", kind="post")
+
+    class HeldFakeCore(FakeCore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._browser = SimpleNamespace(action_control_failed=False, network_resume_at=0.0)
+
+        @contextmanager
+        def verified_single_post_scope(self, *_a, is_current=lambda: True, **_kw):
+            if not is_current() or self.is_cancel_requested():
+                raise RuntimeError("cancelled_or_stale")
+            yield
+
+        def diagnose_post_menu(self, *_a, is_current=lambda: True, **_kw):
+            if not is_current() or self.is_cancel_requested():
+                return MenuDiagnosticResult("cancelled_or_stale")
+            return MenuDiagnosticResult("control_unmatched", "menu", True)
+
+    core = HeldFakeCore()
+    worker = XDeleterWorker(core=core)
+    errors: list[str] = []
+    diagnosed: list[MenuDiagnosticResult] = []
+    worker.events.error_occurred.connect(errors.append)
+    worker.events.menu_diagnosed.connect(diagnosed.append)
+    try:
+        worker.cancel_current_operation()
+        if hold_kind == "rate_limit":
+            core.rate_limit_status = 429
+        elif hold_kind == "action_control_failed":
+            core._browser.action_control_failed = True
+        elif hold_kind == "stop_pending":
+            worker._stop_pending = True
+        else:
+            core._browser.network_resume_at = time.time() + 120.0
+
+        worker.enqueue_delete_posts(ExecuteActionsRequest(targets=[target], interval_seconds=0, expected_viewer="tester"))
+        wait_until(qtbot, lambda: len(errors) == 1)
+        assert core.executed_targets == []
+        assert core.cancel_requested
+
+        worker.enqueue_menu_diagnostic(TargetReadRequest(url=target.url, expected_viewer="tester"))
+        wait_until(qtbot, lambda: len(diagnosed) == 1)
+        assert diagnosed[0].reason == "cancelled_or_stale"
+        assert core.cancel_requested
+    finally:
+        worker.shutdown()
+
+
+def test_worker_persists_stores_without_connected_qt_slots(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from kusamushiri.deleted_posts import STORE_FILE_NAME as DELETED_POSTS_FILE_NAME
+    from kusamushiri.deleted_posts import DeletedPostStore
+    from kusamushiri.last_posts import STORE_FILE_NAME as LAST_POSTS_FILE_NAME
+    from kusamushiri.last_posts import LastPostStore
+    from kusamushiri.models import RetryPolicy
+
+    targets = [
+        PostActionTarget(url="https://x.com/tester/status/101", kind="post"),
+        PostActionTarget(url="https://x.com/tester/status/102", kind="post"),
+        PostActionTarget(url="https://x.com/tester/status/103", kind="post"),
+        PostActionTarget(url="https://x.com/tester/status/104", kind="repost"),
+    ]
+
+    class PersistingCore(FakeCore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._browser = SimpleNamespace(profile_dir=tmp_path)
+
+        def execute_post_action(self, target: PostActionTarget) -> PostActionResult:
+            if target.url.endswith("/101"):
+                return PostActionResult(target, "ポスト削除", True, None)
+            if target.url.endswith("/102"):
+                return PostActionResult(target, "ポスト削除", True, None, already_deleted=True)
+            if target.url.endswith("/103"):
+                return PostActionResult(target, "ポスト削除", False, "boom", "permanent")
+            return PostActionResult(target, "リポスト解除", True, None)
+
+    core = PersistingCore()
+    worker = XDeleterWorker(core=core)
+    # Intentionally connect NO Qt slots; wait for each command to finish on the worker thread.
+    import time
+
+    def wait_flag(predicate: Callable[[], bool]) -> None:
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end and not predicate():
+            time.sleep(0.01)
+        assert predicate()
+
+    worker.enqueue_delete_posts(
+        ExecuteActionsRequest(targets=targets, interval_seconds=0, retry_policy=RetryPolicy(max_retries=0))
+    )
+    wait_flag(lambda: DeletedPostStore(tmp_path / DELETED_POSTS_FILE_NAME).load() == {"101", "102"})
+
+    worker.enqueue_fetch_last_posts(FetchLastPostsRequest(targets=[_follow("alice"), _follow("bob")], interval_seconds=0))
+    wait_flag(lambda: set(LastPostStore(tmp_path / LAST_POSTS_FILE_NAME).load()) == {"alice", "bob"})
+
+    worker.enqueue_unfollow(UnfollowRequest(targets=[_follow("alice")], interval_seconds=0))
+    wait_flag(lambda: set(LastPostStore(tmp_path / LAST_POSTS_FILE_NAME).load()) == {"bob"})
+    worker.shutdown()
+
+    assert DeletedPostStore(tmp_path / DELETED_POSTS_FILE_NAME).load() == {"101", "102"}
+    last_posts = LastPostStore(tmp_path / LAST_POSTS_FILE_NAME).load()
+    assert "alice" not in last_posts
+    assert "bob" in last_posts
+
+
+def test_worker_persists_partial_deleted_posts_on_action_batch_error_and_surfaces_save_errors(
+    qtbot, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from kusamushiri.deleted_posts import STORE_FILE_NAME as DELETED_POSTS_FILE_NAME
+    from kusamushiri.deleted_posts import DeletedPostStore
+
+    targets = [
+        PostActionTarget(url="https://x.com/tester/status/201", kind="post"),
+        PostActionTarget(url="https://x.com/tester/status/202", kind="post"),
+    ]
+
+    class FaultCore(FakeCore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._browser = SimpleNamespace(profile_dir=tmp_path)
+
+        def execute_post_action(self, target: PostActionTarget) -> PostActionResult:
+            if target.url.endswith("/202"):
+                raise RuntimeError("unexpected crash")
+            return PostActionResult(target, "ポスト削除", True, None)
+
+    core = FaultCore()
+    worker = XDeleterWorker(core=core)
+    try:
+        worker.enqueue_delete_posts(ExecuteActionsRequest(targets=targets, interval_seconds=0))
+        wait_until(qtbot, lambda: "201" in DeletedPostStore(tmp_path / DELETED_POSTS_FILE_NAME).load())
+    finally:
+        worker.shutdown()
+
+    # Save errors on worker thread must be surfaced via status_changed without crashing completion.
+    def fail_record(self, _ids):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(DeletedPostStore, "record", fail_record)
+    core2 = FakeCore()
+    core2._browser = SimpleNamespace(profile_dir=tmp_path)  # type: ignore[attr-defined]
+    worker2 = XDeleterWorker(core=core2)
+    completed: list[list[PostActionResult]] = []
+    statuses: list[str] = []
+    worker2.events.delete_completed.connect(completed.append)
+    worker2.events.status_changed.connect(statuses.append)
+    try:
+        worker2.enqueue_delete_posts(ExecuteActionsRequest(targets=[targets[0]], interval_seconds=0))
+        wait_until(qtbot, lambda: len(completed) == 1)
+        assert any("disk full" in message for message in statuses)
+    finally:
+        worker2.shutdown()
+
+
+def test_worker_start_browser_does_not_emit_ready_when_cancelled(qtbot) -> None:
+    started = threading.Event()
+    resume = threading.Event()
+
+    class SlowStartCore(FakeCore):
+        def start_browser(self, account_name: str | None = None) -> None:
+            self.calls.append("start_browser")
+            self.account_name = account_name
+            started.set()
+            assert resume.wait(3)
+            self.page = object()
+
+    core = SlowStartCore()
+    worker = XDeleterWorker(core=core)
+    ready: list[bool] = []
+    stopped: list[bool] = []
+    worker.events.browser_ready.connect(lambda: ready.append(True))
+    worker.events.browser_stopped.connect(lambda: stopped.append(True))
+    try:
+        worker.enqueue_start_browser("default")
+        assert started.wait(3)
+        worker.enqueue_stop_browser()
+        resume.set()
+        wait_until(qtbot, lambda: bool(stopped))
+        assert ready == []
+        assert "go_to_home" not in core.calls
+    finally:
+        resume.set()
+        worker.shutdown()
+
+
+def test_worker_unfollow_and_last_posts_break_before_interval_on_core_cancel(qtbot) -> None:
+    class CoreCancelFake(FakeCore):
+        def unfollow_account(self, username: str) -> tuple[bool, str | None]:
+            self.calls.append(f"unfollow_account:{username}")
+            self.request_cancel()
+            return True, None
+
+        def fetch_last_post(self, username: str) -> LastPostResult:
+            self.calls.append(f"fetch_last_post:{username}")
+            self.request_cancel()
+            return LastPostResult(username, True, "2026-09-30T00:00:00+00:00", "2026-10-01T00:00:00+00:00")
+
+    core = CoreCancelFake()
+    worker = XDeleterWorker(core=core)
+    unfollowed: list[list[UnfollowResult]] = []
+    fetched: list[list[LastPostResult]] = []
+    worker.events.unfollow_completed.connect(unfollowed.append)
+    worker.events.last_posts_completed.connect(fetched.append)
+    try:
+        worker.enqueue_unfollow(UnfollowRequest(targets=[_follow("alice"), _follow("bob")], interval_seconds=30))
+        wait_until(qtbot, lambda: len(unfollowed) == 1)
+        assert core.calls == ["unfollow_account:alice"]
+
+        worker.enqueue_fetch_last_posts(
+            FetchLastPostsRequest(targets=[_follow("alice"), _follow("bob")], interval_seconds=30)
+        )
+        wait_until(qtbot, lambda: len(fetched) == 1)
+        assert core.calls == ["unfollow_account:alice", "fetch_last_post:alice"]
+    finally:
+        worker.shutdown()

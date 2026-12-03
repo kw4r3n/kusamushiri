@@ -5,6 +5,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QColor, QPalette
@@ -12,14 +13,17 @@ from PySide6.QtWidgets import QApplication
 
 from kusamushiri.actions import action_label_for
 from kusamushiri.core import XDeleterCore, rate_limit_message
+from kusamushiri.deleted_posts import STORE_FILE_NAME as DELETED_POSTS_FILE_NAME
 from kusamushiri.deleted_posts import DeletedPostStore
 from kusamushiri.follows import ExportFollowingRequest, UnfollowRequest, UnfollowResult, write_follow_list
 from kusamushiri.gui import XDeleterWindow
 from kusamushiri.i18n import set_language, tr
-from kusamushiri.last_posts import FetchLastPostsRequest, LastPostResult, apply_last_post_entries
+from kusamushiri.last_posts import STORE_FILE_NAME as LAST_POSTS_FILE_NAME
+from kusamushiri.last_posts import FetchLastPostsRequest, LastPostResult, LastPostStore, apply_last_post_entries
 from kusamushiri.logger import logger
 from kusamushiri.menu_diagnostic import MenuDiagnosticResult
-from kusamushiri.models import CollectRequest, ExecuteActionsRequest, RetryPolicy
+from kusamushiri.models import CollectRequest, ExecuteActionsRequest, PostActionResult, RetryPolicy
+from kusamushiri.parsing import extract_post_id
 from kusamushiri.paths import configure_frozen_browser_path, migrate_legacy_app_data
 from kusamushiri.progress import ActionJournal
 from kusamushiri.retry import ActionBatchError, run_post_actions
@@ -161,6 +165,7 @@ class XDeleterWorker:
         self._cancel_event = threading.Event()
         self._command_lock = threading.RLock()
         self._generation = 0
+        self._stop_pending = False
         self._commands: queue.Queue[_QueuedCommand | None] = queue.Queue()
         self._thread = threading.Thread(
             target=self._run,
@@ -190,6 +195,7 @@ class XDeleterWorker:
 
     def enqueue_stop_browser(self) -> None:
         with self._command_lock:
+            self._stop_pending = True
             self.cancel_current_operation()
             self._discard_pending_commands()
             self._enqueue(StopBrowserCommand())
@@ -226,19 +232,80 @@ class XDeleterWorker:
             if self._active_core is not None:
                 self._active_core.request_cancel()
 
+    def _has_active_hold(self, core: XDeleterCore) -> bool:
+        if self._stop_pending or core.rate_limit_status is not None:
+            return True
+        browser = getattr(core, "_browser", None)
+        return browser is not None and (
+            bool(getattr(browser, "action_control_failed", False))
+            or float(getattr(browser, "network_resume_at", 0.0) or 0.0) > time.time()
+        )
+
     def _clear_cancel(self, core: XDeleterCore, queued: _QueuedCommand) -> bool:
         # Cancellation also invalidates commands already removed from the queue.
         # Check their generation and reset both Events atomically with cancellation.
         with self._command_lock:
             if queued.generation != self._generation:
                 return False
-            if not isinstance(queued.command, CheckLoginCommand) or (
-                core.rate_limit_status is None
-                and not (isinstance(core, XDeleterCore) and core._browser.network_resume_at > time.time())
-            ):
+            guarded_post = (
+                isinstance(queued.command, DeletePostsCommand)
+                and queued.command.request.expected_viewer is not None
+            )
+            if guarded_post:
+                if (self._cancel_event.is_set() or core.is_cancel_requested()) and not self._has_active_hold(core):
+                    self._cancel_event.clear()
+                    core.clear_cancel()
+                return True
+            if not isinstance(queued.command, CheckLoginCommand) or not self._has_active_hold(core):
                 self._cancel_event.clear()
                 core.clear_cancel()
             return True
+
+    def _profile_dir(self, core: XDeleterCore) -> Path | None:
+        browser = getattr(core, "_browser", None)
+        profile_dir = getattr(browser, "profile_dir", None)
+        return profile_dir if isinstance(profile_dir, Path) else None
+
+    def _persist_deleted_posts(self, profile_dir: Path | None, results: list[PostActionResult]) -> None:
+        if profile_dir is None:
+            return
+        post_ids = [
+            extract_post_id(result.target.url)
+            for result in results
+            if (result.success or result.already_deleted) and result.target.kind == "post"
+        ]
+        if not post_ids:
+            return
+        try:
+            DeletedPostStore(profile_dir / DELETED_POSTS_FILE_NAME).record(post_ids)
+        except OSError as error:
+            logger.exception("Failed to save deleted post IDs.")
+            self.events.status_changed.emit(
+                tr("削除済みポストの記録を保存できませんでした: {message}", message=str(error))
+            )
+
+    def _persist_last_posts(self, profile_dir: Path | None, results: list[LastPostResult]) -> None:
+        if profile_dir is None or not any(result.success for result in results):
+            return
+        try:
+            LastPostStore(profile_dir / LAST_POSTS_FILE_NAME).record(results)
+        except OSError as error:
+            logger.exception("Failed to save last-post results.")
+            self.events.status_changed.emit(tr("取得結果を保存できませんでした: {message}", message=str(error)))
+
+    def _remove_unfollowed_last_posts(self, profile_dir: Path | None, results: list[UnfollowResult]) -> None:
+        if profile_dir is None:
+            return
+        succeeded = {result.target.username for result in results if result.success}
+        if not succeeded:
+            return
+        try:
+            LastPostStore(profile_dir / LAST_POSTS_FILE_NAME).remove(succeeded)
+        except OSError as error:
+            logger.exception("Failed to remove unfollowed accounts from the last-post store.")
+            self.events.status_changed.emit(
+                tr("最終ポスト日の記録を削除できませんでした: {message}", message=str(error))
+            )
 
     def _emit_rate_limit(self, core: XDeleterCore) -> None:
         """Tell the window before the job's own result, so the result reads as a stop, not a retryable failure."""
@@ -278,6 +345,14 @@ class XDeleterWorker:
             command = queued.command
             try:
                 if isinstance(command, MenuDiagnosticCommand):
+                    with self._command_lock:
+                        if (
+                            queued.generation == self._generation
+                            and (self._cancel_event.is_set() or core.is_cancel_requested())
+                            and not self._has_active_hold(core)
+                        ):
+                            self._cancel_event.clear()
+                            core.clear_cancel()
                     def menu_current(queued_menu: _QueuedCommand = queued) -> bool:
                         with self._command_lock:
                             return (queued_menu.generation == self._generation and self._active_core is core
@@ -296,8 +371,7 @@ class XDeleterWorker:
                         result = MenuDiagnosticResult("read_failed")
                     self.events.menu_diagnosed.emit(result)
                     continue
-                guarded_post = isinstance(command, DeletePostsCommand) and command.request.expected_viewer is not None
-                if not isinstance(command, StopBrowserCommand) and not guarded_post and not self._clear_cancel(core, queued):
+                if not isinstance(command, StopBrowserCommand) and not self._clear_cancel(core, queued):
                     continue
 
                 if isinstance(command, StartBrowserCommand):
@@ -307,7 +381,11 @@ class XDeleterWorker:
                     if command.retry_policy is not None:
                         core.prepare_post_action_policy(command.retry_policy)
                     core.start_browser(account_name=command.account_name)
+                    if self._cancel_event.is_set():
+                        continue
                     core.go_to_home()
+                    if self._cancel_event.is_set():
+                        continue
                     self.events.status_changed.emit(
                         tr("ブラウザを起動しました。ログイン後に確認を実行します。")
                     )
@@ -319,6 +397,9 @@ class XDeleterWorker:
                         core.stop_browser()
                         self.events.status_changed.emit(tr("ブラウザを停止しました。"))
                     finally:
+                        with self._command_lock:
+                            if queued.generation == self._generation:
+                                self._stop_pending = False
                         # The window keeps its controls locked until this arrives, even if stopping failed.
                         self.events.browser_stopped.emit()
                     continue
@@ -367,11 +448,11 @@ class XDeleterWorker:
                     active_core = self._require_running_core(core)
                     journal = None
                     known_successes = None
+                    profile_dir = self._profile_dir(active_core)
                     if isinstance(active_core, XDeleterCore):
-                        profile_dir = active_core._browser.profile_dir
                         if profile_dir is None:
                             raise RuntimeError("Browser profile is unknown; cannot safely record actions")
-                        known_successes = {f"post:{post_id}" for post_id in DeletedPostStore(profile_dir / "deleted-posts.json").load()}
+                        known_successes = {f"post:{post_id}" for post_id in DeletedPostStore(profile_dir / DELETED_POSTS_FILE_NAME).load()}
                         journal = ActionJournal(profile_dir / "action-progress.json", profile_dir.name.removeprefix("chromium-profile-"))
                     def action_current(queued_action: _QueuedCommand = queued) -> bool:
                         with self._command_lock:
@@ -388,17 +469,24 @@ class XDeleterWorker:
                             current_view_only=command.request.current_view_only,
                             worker_thread_id=self._thread.ident, is_current=action_current,
                         )
-                    with identity_scope:
-                        results = run_post_actions(
-                            active_core, command.request.targets, command.request.interval_seconds, policy,
-                            journal=journal, wait_for_cancel=None if isinstance(active_core, XDeleterCore) else self._cancel_event.wait,
-                            known_successes=known_successes,
-                            resume=command.request.resume,
-                            on_progress=lambda target, index, total: self.events.delete_progress.emit(
-                                action_label_for(target.kind),
-                                target.url, index, total),
-                            on_status=self.events.status_changed.emit,
-                        )
+                    results: list[PostActionResult] = []
+                    try:
+                        with identity_scope:
+                            results = run_post_actions(
+                                active_core, command.request.targets, command.request.interval_seconds, policy,
+                                journal=journal, wait_for_cancel=None if isinstance(active_core, XDeleterCore) else self._cancel_event.wait,
+                                known_successes=known_successes,
+                                resume=command.request.resume,
+                                on_progress=lambda target, index, total: self.events.delete_progress.emit(
+                                    action_label_for(target.kind),
+                                    target.url, index, total),
+                                on_status=self.events.status_changed.emit,
+                            )
+                    except ActionBatchError as batch_error:
+                        results = list(batch_error.results)
+                        raise
+                    finally:
+                        self._persist_deleted_posts(profile_dir, results)
                     logger.info("Finished delete batch: %s/%s succeeded",
                                 sum(result.success for result in results), len(command.request.targets))
                     if core.is_cancel_requested() and not self._cancel_event.is_set():
@@ -448,17 +536,25 @@ class XDeleterWorker:
                 if isinstance(command, UnfollowCommand):
                     command.request.validate()
                     active_core = self._require_running_core(core)
+                    profile_dir = self._profile_dir(active_core)
                     targets = command.request.targets
                     interval_seconds = command.request.interval_seconds
                     unfollow_results: list[UnfollowResult] = []
-                    for index, target in enumerate(targets, start=1):
-                        if self._cancel_event.is_set() or active_core.is_cancel_requested():
-                            break
-                        self.events.unfollow_progress.emit(target.username, index, len(targets))
-                        success, error_message = active_core.unfollow_account(target.username)
-                        unfollow_results.append(UnfollowResult(target, success, error_message))
-                        if interval_seconds > 0 and index < len(targets) and self._cancel_event.wait(interval_seconds):
-                            break
+                    try:
+                        for index, target in enumerate(targets, start=1):
+                            if self._cancel_event.is_set() or active_core.is_cancel_requested():
+                                break
+                            self.events.unfollow_progress.emit(target.username, index, len(targets))
+                            success, error_message = active_core.unfollow_account(target.username)
+                            unfollow_results.append(UnfollowResult(target, success, error_message))
+                            if (
+                                interval_seconds > 0
+                                and index < len(targets)
+                                and (active_core.is_cancel_requested() or self._cancel_event.wait(interval_seconds))
+                            ):
+                                break
+                    finally:
+                        self._remove_unfollowed_last_posts(profile_dir, unfollow_results)
                     logger.info(
                         "Finished unfollow batch: %s/%s succeeded",
                         sum(1 for result in unfollow_results if result.success),
@@ -472,16 +568,24 @@ class XDeleterWorker:
                 if isinstance(command, FetchLastPostsCommand):
                     command.request.validate()
                     active_core = self._require_running_core(core)
+                    profile_dir = self._profile_dir(active_core)
                     targets = command.request.targets
                     interval_seconds = command.request.interval_seconds
                     last_post_results: list[LastPostResult] = []
-                    for index, target in enumerate(targets, start=1):
-                        if self._cancel_event.is_set():
-                            break
-                        self.events.last_post_progress.emit(target.username, index, len(targets))
-                        last_post_results.append(active_core.fetch_last_post(target.username))
-                        if interval_seconds > 0 and index < len(targets) and self._cancel_event.wait(interval_seconds):
-                            break
+                    try:
+                        for index, target in enumerate(targets, start=1):
+                            if self._cancel_event.is_set() or active_core.is_cancel_requested():
+                                break
+                            self.events.last_post_progress.emit(target.username, index, len(targets))
+                            last_post_results.append(active_core.fetch_last_post(target.username))
+                            if (
+                                interval_seconds > 0
+                                and index < len(targets)
+                                and (active_core.is_cancel_requested() or self._cancel_event.wait(interval_seconds))
+                            ):
+                                break
+                    finally:
+                        self._persist_last_posts(profile_dir, last_post_results)
                     logger.info(
                         "Finished last-post batch: %s/%s succeeded",
                         sum(1 for result in last_post_results if result.success),
@@ -506,6 +610,7 @@ class XDeleterWorker:
         with self._command_lock:
             if not self._thread.is_alive():
                 return
+            self._stop_pending = True
             self.cancel_current_operation()
             self._discard_pending_commands()
             self._commands.put(None)
